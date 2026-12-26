@@ -241,6 +241,7 @@ func TestHandleRunLifecycle(t *testing.T) {
 
 	// 2. Start run
 	startCfg := config.DefaultConfig()
+	startCfg.Destination.Transport = "mock"
 	startCfg.Simulation.TargetEPS = 500
 	startCfg.Simulation.DurationSeconds = 60
 	bodyBytes, _ := json.Marshal(startCfg)

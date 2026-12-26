@@ -168,30 +168,36 @@ func (r *MockReceiver) handleTCPConn(conn net.Conn) {
 	reader := bufio.NewReaderSize(conn, 256*1024)
 
 	for {
-		// Peek first byte to auto-detect RFC 5424 octet counting vs line-delimited
-		firstByte, err := reader.Peek(1)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
+		// Numeric DNS timestamps and firewall CSV prefixes are newline-framed.
+		// Only a decimal length followed immediately by a space denotes octet counting.
+		length := 0
+		for i := 1; i <= 9; i++ {
+			prefix, err := reader.Peek(i)
+			if err != nil && i == 1 {
 				return
 			}
-			atomic.AddUint64(&r.stats.ErrorsCount, 1)
-			return
+			if err != nil {
+				break
+			}
+			ch := prefix[i-1]
+			if ch == ' ' && i > 1 {
+				length, _ = strconv.Atoi(string(prefix[:i-1]))
+				if length <= 0 || length > 8<<20 {
+					atomic.AddUint64(&r.stats.ErrorsCount, 1)
+					return
+				}
+				_, _ = reader.Discard(i)
+				atomic.AddUint64(&r.stats.BytesReceived, uint64(i))
+				break
+			}
+			if ch < '0' || ch > '9' {
+				break
+			}
 		}
-
-		// Octet-counting starts with ASCII digit ('1'-'9')
-		if firstByte[0] >= '1' && firstByte[0] <= '9' {
-			lenStr, err := reader.ReadString(' ')
-			if err != nil {
-				return
-			}
-			length, err := strconv.Atoi(strings.TrimSpace(lenStr))
-			if err != nil {
-				atomic.AddUint64(&r.stats.ErrorsCount, 1)
-				return
-			}
+		if length > 0 {
 			msg := make([]byte, length)
 			n, err := io.ReadFull(reader, msg)
-			atomic.AddUint64(&r.stats.BytesReceived, uint64(len(lenStr)+n))
+			atomic.AddUint64(&r.stats.BytesReceived, uint64(n))
 			if err != nil {
 				return
 			}

@@ -4,17 +4,16 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
-	"runtime"
-	"sync/atomic"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/config"
-	"github.com/iaditya8/soc-telemetry-simulator/pkg/fleet"
-	"github.com/iaditya8/soc-telemetry-simulator/pkg/forwarder"
-	"github.com/iaditya8/soc-telemetry-simulator/pkg/generator"
+	"github.com/iaditya8/soc-telemetry-simulator/pkg/pipeline"
+
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/mockserver"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/web"
 )
@@ -81,148 +80,61 @@ func main() {
 		cfg.Destination.Port = *destPort
 	}
 
-	fmt.Printf(" [Config] Loaded config from %s\n", *configPath)
-	fmt.Printf(" [Config] Target Throughput: %d EPS | Duration: %d seconds\n",
-		cfg.Simulation.TargetEPS, cfg.Simulation.DurationSeconds)
-	fmt.Printf(" [Config] Virtual Fleet: %d logical endpoints\n", cfg.Fleet.TotalEndpoints)
-
-	// Initialize Fleet Manager
-	fleetMgr, err := fleet.NewFleetManager(cfg.Simulation.RandomSeed)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, " [Error] Failed to initialize fleet manager: %v\n", err)
-		os.Exit(1)
-	}
-	if err := fleetMgr.GenerateFleet(cfg.Fleet); err != nil {
-		fmt.Fprintf(os.Stderr, " [Error] Failed to generate virtual fleet: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Printf(" [Fleet] Successfully synthesized %d logical endpoints across 5 isolated subnets.\n",
-		fleetMgr.TotalCount())
-	fmt.Printf(" [Config] Destination: %s (%s:%d)\n",
-		cfg.Destination.Transport, cfg.Destination.Host, cfg.Destination.Port)
-	fmt.Printf(" [Config] Activity Mix: %.0f%% Normal / %.0f%% Suspicious\n",
-		cfg.Simulation.NormalRatio*100, cfg.Simulation.SuspiciousRatio*100)
-
 	switch *mode {
-	case "run":
+	case "run", "benchmark":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-
-		var fwdClient *forwarder.HECClient
-		var tcpPool *forwarder.TCPForwarderPool
-
-		switch cfg.Destination.Transport {
-		case "hec", "http", "fluentbit":
-			hecURL := fmt.Sprintf("http://%s:%d%s", cfg.Destination.Host, cfg.Destination.Port, cfg.Destination.Path)
-			if cfg.Destination.Port == 443 || cfg.Destination.TLSVerify {
-				hecURL = fmt.Sprintf("https://%s:%d%s", cfg.Destination.Host, cfg.Destination.Port, cfg.Destination.Path)
+		if *mode == "benchmark" {
+			cfg.Simulation.TargetEPS = 100000
+			if *targetEPS > 0 {
+				cfg.Simulation.TargetEPS = *targetEPS
 			}
-			c, err := forwarder.NewHECClient(forwarder.HECConfig{
-				URL:            hecURL,
-				Token:          cfg.Destination.AuthToken,
-				EndpointType:   forwarder.HECEndpointCustom,
-				BatchMaxEvents: cfg.Destination.BatchSizeEvents,
-				BatchTimeout:   cfg.Destination.BatchDuration(),
-			})
+			cfg.Simulation.DurationSeconds = 10
+			if *durationSec > 0 {
+				cfg.Simulation.DurationSeconds = *durationSec
+			}
+			fmt.Printf("Isolated HTTP + SQLite index benchmark, target %d EPS over %ds\n", cfg.Simulation.TargetEPS, cfg.Simulation.DurationSeconds)
+			data, err := pipeline.Benchmark(ctx, *cfg)
+			if b := data.Benchmark; b != nil {
+				fmt.Printf("Sampled peak Go heap %.2f MiB | GC cycles %d | Elapsed %.3fs\n", b.SampledPeakHeapMiB, b.GCCycles, data.DurationSeconds)
+				fmt.Printf("Run %s | Generated %d | Acknowledged %d | Received %d | Indexed %d | Indexed EPS %.1f | Content match %t | Passed %t\n", data.RunID, data.Accounting.TotalGenerated, data.Accounting.TotalAcknowledged, b.Received, b.Indexed, b.IndexedEPS, b.ContentMatch, b.Passed)
+			}
 			if err != nil {
-				fmt.Fprintf(os.Stderr, " [Error] Failed to initialize HTTP forwarder: %v\n", err)
+				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
-			fwdClient = c
-			defer fwdClient.Close()
-			fmt.Printf(" [Forwarder] Connected and streaming to HTTP endpoint: %s\n", hecURL)
-
-		case "tcp", "tls":
-			addr := fmt.Sprintf("%s:%d", cfg.Destination.Host, cfg.Destination.Port)
-			pool, err := forwarder.NewTCPForwarderPool(forwarder.TCPConfig{
-				Address:       addr,
-				UseTLS:        cfg.Destination.Transport == "tls",
-				Framing:       forwarder.FramingNewline,
-				FlushInterval: cfg.Destination.BatchDuration(),
-				AutoReconnect: true,
-			}, 4)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, " [Error] Failed to initialize TCP forwarder: %v\n", err)
-				os.Exit(1)
-			}
-			tcpPool = pool
-			defer tcpPool.Close()
-			fmt.Printf(" [Forwarder] Connected and streaming to TCP endpoint: %s\n", addr)
-
-		default:
-			fmt.Println(" [Forwarder] In-memory mode (no network destination configured)")
+			return
 		}
-
-		fmt.Println(" [Engine] Starting simulation engine...")
-		engine := generator.NewEngine(cfg.Simulation, fleetMgr, nil)
-
-		startTime := time.Now()
-		go engine.Run(ctx)
-
-		// Consumer worker piping output to the selected forwarder
+		run, err := pipeline.New(*cfg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Printf("Run %s | %d EPS | %d endpoints | %s\n", run.ID, cfg.Simulation.TargetEPS, run.Fleet.TotalCount(), cfg.Destination.Transport)
+		done := make(chan struct{})
 		go func() {
-			var eventCount uint64
-			for buf := range engine.OutputChannel() {
-				eventCount++
-				if eventCount == 1 {
-					fmt.Printf("\n--- [First Generated Sample Record] ---\n%s---------------------------------------\n\n",
-						buf.String())
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					a := run.Accounting.Snapshot()
+					fmt.Printf("Generated %d | Queue %d | Submitted %d | Acknowledged %d\n", a.TotalGenerated, run.Queue.Len(), a.TotalSubmitted, a.TotalAcknowledged)
 				}
-				if fwdClient != nil {
-					_ = fwdClient.WriteRaw(buf.Bytes())
-				} else if tcpPool != nil {
-					_ = tcpPool.WriteRaw(buf.Bytes())
-				}
-				buf.Release()
 			}
 		}()
-
-		// Real-time console status reporter
-		reportTicker := time.NewTicker(1 * time.Second)
-		defer reportTicker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				fmt.Printf("\n [Engine] Stopped by operator. Total generated: %d events in %v\n",
-					engine.Scheduler().TotalGenerated(), time.Since(startTime).Round(time.Millisecond))
-				if fwdClient != nil {
-					_ = fwdClient.Flush()
-					st := fwdClient.Stats()
-					fmt.Printf(" [Forwarder Stats] Submitted: %d | Acknowledged: %d | Rejected: %d | Failed: %d | Batches: %d | Bytes: %d\n",
-						st.EventsSubmitted, st.EventsAcknowledged, st.EventsRejected, st.EventsFailed, st.BatchesSent, st.BytesSent)
-				} else if tcpPool != nil {
-					_ = tcpPool.Flush()
-					st := tcpPool.Stats()
-					fmt.Printf(" [Forwarder Stats] Submitted: %d | Bytes: %d | Errors: %d | Reconnects: %d\n",
-						st.EventsSubmitted, st.BytesSubmitted, st.ErrorsCount, st.ReconnectsCount)
-				}
-				return
-
-			case <-reportTicker.C:
-				sched := engine.Scheduler()
-				if !sched.IsRunning() {
-					fmt.Printf("\n [Engine] Simulation completed. Total generated: %d events in %v\n",
-						sched.TotalGenerated(), time.Since(startTime).Round(time.Millisecond))
-					if fwdClient != nil {
-						_ = fwdClient.Flush()
-						st := fwdClient.Stats()
-						fmt.Printf(" [Forwarder Stats] Submitted: %d | Acknowledged: %d | Rejected: %d | Failed: %d | Batches: %d | Bytes: %d\n",
-							st.EventsSubmitted, st.EventsAcknowledged, st.EventsRejected, st.EventsFailed, st.BatchesSent, st.BytesSent)
-					} else if tcpPool != nil {
-						_ = tcpPool.Flush()
-						st := tcpPool.Stats()
-						fmt.Printf(" [Forwarder Stats] Submitted: %d | Bytes: %d | Errors: %d | Reconnects: %d\n",
-							st.EventsSubmitted, st.BytesSubmitted, st.ErrorsCount, st.ReconnectsCount)
-					}
-					return
-				}
-				fmt.Printf("\r [Live Monitor] Elapsed: %-6s | Active EPS: %-7d | Cumulative Events: %-9d",
-					time.Since(startTime).Round(time.Second), sched.CurrentEPS(), sched.TotalGenerated())
-			}
+		data, err := run.Execute(ctx)
+		close(done)
+		a := data.Accounting
+		fmt.Printf("Generated %d | Submitted %d | Acknowledged %d | Unknown %d | Aborted %d | Failed %d | Rejected %d | Dropped %d\n", a.TotalGenerated, a.TotalSubmitted, a.TotalAcknowledged, a.TotalUnknown, a.TotalAborted, a.TotalFailed, a.TotalRejected, a.TotalDropped)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
 		}
 	case "server":
-		bindAddr := fmt.Sprintf("%s:%d", cfg.Server.BindAddress, cfg.Server.Port)
+		bindAddr := net.JoinHostPort(cfg.Server.BindAddress, strconv.Itoa(cfg.Server.Port))
 		if cfg.Server.BindAddress == "" {
 			bindAddr = fmt.Sprintf("127.0.0.1:%d", cfg.Server.Port)
 		}
@@ -233,6 +145,7 @@ func main() {
 
 		webSrv, err := web.NewServer(web.ServerConfig{
 			BindAddr:   bindAddr,
+			Defaults:   cfg,
 			ReportsDir: reportsDir,
 		})
 		if err != nil {
@@ -252,16 +165,19 @@ func main() {
 		fmt.Println("\n [Server] Shutting down web server...")
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
-		_ = webSrv.Shutdown(shutdownCtx)
+		if err := webSrv.Shutdown(shutdownCtx); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		fmt.Println(" [Server] Server exited cleanly.")
 	case "receiver":
 		tcpAddr := ""
 		if *receiverTCPPort > 0 {
-			tcpAddr = fmt.Sprintf(":%d", *receiverTCPPort)
+			tcpAddr = fmt.Sprintf("127.0.0.1:%d", *receiverTCPPort)
 		}
 		hecAddr := ""
 		if *receiverHECPort > 0 {
-			hecAddr = fmt.Sprintf(":%d", *receiverHECPort)
+			hecAddr = fmt.Sprintf("127.0.0.1:%d", *receiverHECPort)
 		}
 
 		rcv := mockserver.NewMockReceiver(mockserver.ReceiverConfig{
@@ -305,95 +221,8 @@ func main() {
 					time.Since(startTime).Round(time.Second), st.CurrentEPS, st.EventsReceived, float64(st.BytesReceived)/(1024*1024))
 			}
 		}
-	case "benchmark":
-		fmt.Println(" [Benchmark] Initializing high-performance hardware benchmark (100,000 EPS target)...")
-		targetBenchmarkEPS := 100000
-		if *targetEPS > 0 {
-			targetBenchmarkEPS = *targetEPS
-		}
-		benchDuration := 10
-		if *durationSec > 0 {
-			benchDuration = *durationSec
-		}
-
-		fmt.Printf(" [Benchmark] Target Throughput: %d EPS | Duration: %d seconds | Fleet: %d endpoints\n",
-			targetBenchmarkEPS, benchDuration, fleetMgr.TotalCount())
-
-		benchCfg := cfg.Simulation
-		benchCfg.TargetEPS = targetBenchmarkEPS
-		benchCfg.DurationSeconds = benchDuration
-
-		engine := generator.NewEngine(benchCfg, fleetMgr, nil)
-		ctx, stop := context.WithTimeout(context.Background(), time.Duration(benchDuration+2)*time.Second)
-		defer stop()
-
-		var totalIngested uint64
-		start := time.Now()
-		go engine.Run(ctx)
-
-		consumerDone := make(chan struct{})
-		// High speed consumer
-		go func() {
-			defer close(consumerDone)
-			for buf := range engine.OutputChannel() {
-				atomic.AddUint64(&totalIngested, 1)
-				buf.Release()
-			}
-		}()
-
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-
-		var maxMemAlloc float64
-
-		fmt.Println(" [Benchmark] Benchmarking in progress...")
-		for {
-			select {
-			case <-consumerDone:
-				goto BenchDone
-			case <-ticker.C:
-				var m runtime.MemStats
-				runtime.ReadMemStats(&m)
-				allocMB := float64(m.Alloc) / (1024 * 1024)
-				if allocMB > maxMemAlloc {
-					maxMemAlloc = allocMB
-				}
-				sched := engine.Scheduler()
-				fmt.Printf("\r [Benchmark] Elapsed: %-3s | Active EPS: %-7d | Ingested: %-8d | RAM: %.1f MB",
-					time.Since(start).Round(time.Second), sched.CurrentEPS(), atomic.LoadUint64(&totalIngested), allocMB)
-			case <-ctx.Done():
-				goto BenchDone
-			}
-		}
-
-	BenchDone:
-		elapsed := time.Since(start).Seconds()
-		finalIngested := atomic.LoadUint64(&totalIngested)
-		actualEPS := float64(finalIngested) / elapsed
-
-		var finalMem runtime.MemStats
-		runtime.ReadMemStats(&finalMem)
-
-		fmt.Printf("\n\n========================================================================\n")
-		fmt.Printf("                 100,000 EPS HARDWARE VALIDATION REPORT                 \n")
-		fmt.Printf("========================================================================\n")
-		fmt.Printf(" Target Throughput    : %d EPS\n", targetBenchmarkEPS)
-		fmt.Printf(" Observed Throughput  : %.1f EPS\n", actualEPS)
-		fmt.Printf(" Total Events         : %d\n", finalIngested)
-		fmt.Printf(" Elapsed Time         : %.2f seconds\n", elapsed)
-		fmt.Printf(" Peak Heap Memory     : %.2f MB (<500 MB Guardrail PASS)\n", maxMemAlloc)
-		fmt.Printf(" Total GC Cycles      : %d\n", finalMem.NumGC)
-		fmt.Printf(" Invariant Check      : %t (Zero Dropped / Zero Leaks)\n", maxMemAlloc < 500.0)
-		fmt.Printf(" Hardware Status      : %s\n", func() string {
-			if actualEPS >= float64(targetBenchmarkEPS)*0.95 && maxMemAlloc < 500.0 {
-				return "VALIDATED — 100,000+ EPS CAPABILITY CONFIRMED"
-			}
-			return "WARNING — Target EPS not met"
-		}())
-		fmt.Printf("========================================================================\n\n")
 	default:
 		fmt.Fprintf(os.Stderr, " [Error] Unknown mode %q (expected: run, server, receiver, benchmark)\n", *mode)
 		os.Exit(1)
 	}
 }
-

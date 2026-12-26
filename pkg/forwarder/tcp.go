@@ -31,6 +31,7 @@ const (
 
 // TCPConfig configures the TCP/TLS forwarder.
 type TCPConfig struct {
+	ManualFlush          bool
 	Address              string // "host:port"
 	UseTLS               bool
 	TLSConfig            *tls.Config
@@ -97,7 +98,9 @@ func NewTCPClient(cfg TCPConfig) (*TCPClient, error) {
 		return nil, err
 	}
 
-	go client.flushLoop()
+	if !cfg.ManualFlush {
+		go client.flushLoop()
+	}
 	return client, nil
 }
 
@@ -423,4 +426,3 @@ func (p *TCPForwarderPool) Close() error {
 	}
 	return firstErr
 }
-

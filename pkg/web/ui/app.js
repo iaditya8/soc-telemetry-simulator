@@ -65,10 +65,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const acctDropPct = document.getElementById("acct-drop-pct");
 
   // Source Family
-  const srcWin = document.getElementById("src-windows");
-  const srcLinux = document.getElementById("src-linux");
-  const srcPalo = document.getElementById("src-paloalto");
-  const srcBind = document.getElementById("src-bind9");
+  const scenarios = {"chk-t1110":"T1110.001","chk-t1046":"T1046","chk-t1071":"T1071.004","chk-t1059":"T1059.001","chk-aws":"T1078.004","chk-entra":"T1110.003"};
+  const field = id => document.getElementById("cfg-" + id);
 
   // Preflight gating state
   let preflightPassed = false;
@@ -98,10 +96,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (pkt.state) {
       runStatus.innerText = pkt.state;
-      if (pkt.state === "RUNNING") {
+      if (pkt.state === "RUNNING" || pkt.state === "STOPPING") {
         statusDot.className = "status-dot running";
         btnStart.disabled = true;
-        btnStop.disabled = false;
+        btnStop.disabled = pkt.state !== "RUNNING";
       } else {
         statusDot.className = "status-dot";
         btnStart.disabled = !preflightPassed;
@@ -110,7 +108,12 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
 
-    if (pkt.run_id) activeRunId.innerText = pkt.run_id;
+    document.getElementById("run-error").textContent = pkt.error || "";
+    document.getElementById("queue-cap").textContent = pkt.queue_capacity.toLocaleString();
+    if (pkt.run_id) {
+      activeRunId.innerText = pkt.run_id;
+      targetEpsSub.textContent = "Run target " + pkt.target_eps.toLocaleString() + " EPS";
+    }
 
     if (pkt.elapsed_seconds !== undefined) {
       const s = Math.floor(pkt.elapsed_seconds);
@@ -129,9 +132,10 @@ document.addEventListener("DOMContentLoaded", () => {
       valSplitSub.innerText = `${pkt.total_normal.toLocaleString()} Normal / ${pkt.total_suspicious.toLocaleString()} Threat`;
     }
 
-    if (pkt.total_generated > 0 && pkt.total_acknowledged !== undefined) {
+    valAckRate.textContent = pkt.total_unknown ? "No HTTP acknowledgement" : "No HTTP responses yet";
+    if (pkt.total_generated > 0 && !pkt.total_unknown) {
       const rate = ((pkt.total_acknowledged / pkt.total_generated) * 100).toFixed(1);
-      valAckRate.innerText = `${rate}% Delivery Rate`;
+      valAckRate.innerText = `${rate}% HTTP ACK rate`;
     }
 
     // Queue & Backpressure
@@ -169,17 +173,18 @@ document.addEventListener("DOMContentLoaded", () => {
     acctSubmPct.innerText = `${(((pkt.total_submitted || 0) / tot) * 100).toFixed(1)}%`;
     acctAck.innerText = (pkt.total_acknowledged || 0).toLocaleString();
     acctAckPct.innerText = `${(((pkt.total_acknowledged || 0) / tot) * 100).toFixed(1)}%`;
-    acctFail.innerText = ((pkt.total_failed || 0) + (pkt.total_rejected || 0)).toLocaleString();
-    acctFailPct.innerText = `${((((pkt.total_failed || 0) + (pkt.total_rejected || 0)) / tot) * 100).toFixed(1)}%`;
+    acctFail.innerText = (pkt.total_failed || 0).toLocaleString();
+    acctFailPct.innerText = `${(((pkt.total_failed || 0) / tot) * 100).toFixed(1)}%`;
     acctDrop.innerText = (pkt.total_dropped || 0).toLocaleString();
     acctDropPct.innerText = `${(((pkt.total_dropped || 0) / tot) * 100).toFixed(1)}%`;
 
-    // Sources
-    if (pkt.by_source) {
-      if (pkt.by_source.windows) srcWin.innerText = pkt.by_source.windows.generated.toLocaleString();
-      if (pkt.by_source.linux) srcLinux.innerText = pkt.by_source.linux.generated.toLocaleString();
-      if (pkt.by_source.paloalto) srcPalo.innerText = pkt.by_source.paloalto.generated.toLocaleString();
-      if (pkt.by_source.bind9) srcBind.innerText = pkt.by_source.bind9.generated.toLocaleString();
+    for (const key of ["unknown", "rejected", "aborted"]) {
+      const count = pkt["total_" + key] || 0;
+      document.getElementById("acct-" + key).textContent = count.toLocaleString();
+      document.getElementById("acct-" + key + "-pct").textContent = (100 * count / tot).toFixed(1) + "%";
+    }
+    for (const source of ["windows", "linux", "paloalto", "bind9", "cloudtrail", "entraid"]) {
+      document.getElementById("src-" + source).textContent = (pkt.by_source?.[source]?.generated || 0).toLocaleString();
     }
   }
 
@@ -218,10 +223,11 @@ document.addEventListener("DOMContentLoaded", () => {
         const data = await res.json();
         if (!ws || ws.readyState !== WebSocket.OPEN) {
           runStatus.innerText = data.run_state;
-          if (data.run_state === "RUNNING") {
+          document.getElementById("run-error").textContent = data.run_error || "";
+          if (data.run_state === "RUNNING" || data.run_state === "STOPPING") {
             statusDot.className = "status-dot running";
             btnStart.disabled = true;
-            btnStop.disabled = false;
+            btnStop.disabled = data.run_state !== "RUNNING";
           } else {
             statusDot.className = "status-dot";
             btnStart.disabled = !preflightPassed;
@@ -249,11 +255,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const token = document.getElementById("cfg-token").value;
     const normRatio = parseInt(document.getElementById("cfg-ratio-slider").value, 10) / 100.0;
 
-    const activeScenarios = [];
-    if (document.getElementById("chk-t1110").checked) activeScenarios.push("T1110.001");
-    if (document.getElementById("chk-t1046").checked) activeScenarios.push("T1046");
-    if (document.getElementById("chk-t1071").checked) activeScenarios.push("T1071.004");
-    if (document.getElementById("chk-t1059").checked) activeScenarios.push("T1059.001");
+    const activeScenarios = Object.keys(scenarios).filter(id => document.getElementById(id).checked).map(id => scenarios[id]);
 
     try {
       const res = await fetch("/api/run/start", {
@@ -271,7 +273,11 @@ document.addEventListener("DOMContentLoaded", () => {
             transport: transport,
             host: host,
             port: port,
-            auth_token: token
+            auth_token: token,
+            path: field("path").value,
+            tls_verify: field("https").checked,
+            queue_capacity: Number(field("cap").value),
+            overflow_policy: field("policy").value
           }
         })
       });
@@ -330,12 +336,12 @@ document.addEventListener("DOMContentLoaded", () => {
         <td><code>${ep.id || "EP-0"}</code></td>
         <td><strong>${ep.hostname}</strong></td>
         <td><code>${ep.ip}</code></td>
-        <td>${ep.zone || "Default"}</td>
-        <td><code>${ep.mac_address || "00:00:00:00:00:00"}</code></td>
+        <td>${ep.department || "—"}</td>
+        <td><code>${ep.mac ? Array.from(atob(ep.mac), c => c.charCodeAt(0).toString(16).padStart(2,"0")).join(":") : "—"}</code></td>
         <td><span class="badge-pill pill-normal">${ep.role}</span></td>
-        <td>${ep.os}</td>
-        <td><code>${ep.active_pid || 1000}</code></td>
-        <td><code>${ep.gateway || "10.100.0.1"}</code></td>
+        <td>${ep.os_version}</td>
+        <td><code>${ep.ordinal}</code></td>
+        <td><code>${ep.domain || "—"}</code></td>
       </tr>
     `).join("");
   }
@@ -350,7 +356,7 @@ document.addEventListener("DOMContentLoaded", () => {
       (ep.hostname && ep.hostname.toLowerCase().includes(q)) ||
       (ep.ip && ep.ip.includes(q)) ||
       (ep.role && ep.role.toLowerCase().includes(q)) ||
-      (ep.os && ep.os.toLowerCase().includes(q))
+      (ep.os_version && ep.os_version.toLowerCase().includes(q))
     );
     renderFleetTable(filtered);
   });
@@ -504,11 +510,11 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // Invalidate preflight on configuration changes
-  ["cfg-eps-slider", "cfg-duration", "cfg-ratio-slider", "cfg-transport", "cfg-host", "cfg-port", "cfg-token"].forEach((id) => {
+  ["cfg-eps-slider", "cfg-duration", "cfg-ratio-slider", "cfg-transport", "cfg-host", "cfg-port", "cfg-token", "cfg-path", "cfg-https", "cfg-cap", "cfg-policy"].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.addEventListener("input", invalidatePreflight);
   });
-  ["chk-t1110", "chk-t1046", "chk-t1071", "chk-t1059"].forEach((id) => {
+  Object.keys(scenarios).forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.addEventListener("change", invalidatePreflight);
   });
@@ -538,14 +544,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const port = document.getElementById("cfg-port").value;
     let address = `${host}:${port}`;
     if (transport === "file") {
-      address = "./output/spool";
+      address = "the configured report spool";
     }
 
     try {
       const res = await fetch("/api/preflight", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: transport, address: address, timeout_ms: 2000 })
+        body: JSON.stringify({ type: transport, address: address, tls: field("https").checked || port === "443", timeout_ms: 2000 })
       });
       const data = await res.json();
 
@@ -561,7 +567,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // 2. Formatters integrity check (real execution)
       if (data.checks && data.checks.templates_verified) {
         diagFormatStatus.className = "diag-status status-passed";
-        diagFormatStatus.innerText = "✓ Verified (4 Sources Ready)";
+        diagFormatStatus.innerText = "✓ Verified (6 Sources Ready)";
       } else {
         diagFormatStatus.className = "diag-status status-failed";
         diagFormatStatus.innerText = "✗ Template Verification Failed";
@@ -583,7 +589,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (networkOK) {
         diagDestStatus.className = "diag-status status-passed";
         diagDestStatus.innerText = `✓ Reachable (${data.latency_ms.toFixed(1)} ms)`;
-        diagDestDetail.innerText = transport === "file" ? `Confirmed directory accessibility at ${address}` : `Confirmed active network handshake with ${address}`;
+        diagDestDetail.innerText = transport === "mock" ? "Private receiver starts with the run" : transport === "file" ? `Confirmed directory accessibility at ${address}` : `Confirmed active network handshake with ${address}`;
       } else {
         diagDestStatus.className = "diag-status status-failed";
         diagDestStatus.innerText = `✗ Destination Unreachable`;
@@ -596,13 +602,13 @@ document.addEventListener("DOMContentLoaded", () => {
         btnStart.disabled = false;
         btnStart.title = "Start Simulation Run";
         preflightBanner.className = "preflight-banner success";
-        preflightBanner.innerHTML = `✓ PREFLIGHT PASSED: Simulator is fully primed and validated for 100,000+ EPS transmission.`;
+        preflightBanner.textContent = `✓ PREFLIGHT PASSED: Ready to start. Throughput is measured during the run.`;
       } else {
         preflightPassed = false;
         btnStart.disabled = true;
         btnStart.title = "Preflight validation failed: " + (data.error || "Resolve checks above");
         preflightBanner.className = "preflight-banner error";
-        preflightBanner.innerHTML = `✗ PREFLIGHT FAILED: ${data.error || "One or more preflight diagnostic checks failed."}`;
+        preflightBanner.textContent = `✗ PREFLIGHT FAILED: ${data.error || "One or more preflight diagnostic checks failed."}`;
       }
       preflightBanner.classList.remove("hidden");
     } catch (e) {
@@ -621,6 +627,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function loadReports() {
     try {
+      const history = await fetch("/api/history");
+      const body = document.getElementById("history");
+      body.replaceChildren();
+      if (history.ok) {
+        for (const run of await history.json()) {
+          const a = run.accounting;
+          const row = body.insertRow();
+          for (const value of [run.run_id, a.TotalGenerated, a.TotalAcknowledged, a.TotalUnknown,
+            run.benchmark?.Indexed ?? "—", run.error || "Completed"]) {
+            row.insertCell().textContent = value.toLocaleString();
+          }
+        }
+      }
       const res = await fetch("/api/reports");
       if (res.ok) {
         const reports = await res.json();
@@ -658,7 +677,25 @@ document.addEventListener("DOMContentLoaded", () => {
 
   btnRefreshReports.addEventListener("click", loadReports);
 
-  // Initialize
+  // Start from the actual server configuration without requesting its credentials.
+  fetch("/api/config").then(res => res.json()).then(({simulation: sim, destination: d}) => {
+    epsSlider.max = Math.max(Number(epsSlider.max), sim.target_eps);
+    epsSlider.value = sim.target_eps;
+    ratioSlider.value = Math.round(100 * sim.normal_ratio);
+    field("duration").value = sim.duration_seconds;
+    field("transport").value = d.transport === "splunk_hec" ? "hec" : d.transport;
+    field("host").value = d.host;
+    field("port").value = d.port;
+    field("path").value = d.path;
+    field("https").checked = d.tls_verify;
+    field("cap").value = d.queue_capacity;
+    field("policy").value = d.overflow_policy;
+    for (const [id, technique] of Object.entries(scenarios)) {
+      document.getElementById(id).checked = sim.active_scenarios?.includes(technique);
+    }
+    epsSlider.dispatchEvent(new Event("input"));
+    ratioSlider.dispatchEvent(new Event("input"));
+  }).catch(err => console.error("Could not load server settings", err));
   loadFleet();
   connectWebSocket();
   setInterval(pollStatus, 3000);

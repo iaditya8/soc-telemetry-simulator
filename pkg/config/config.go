@@ -44,16 +44,16 @@ type EndpointDistribution struct {
 
 // DestinationConfig defines the SIEM transport parameters (Spectra/Syslog/HEC).
 type DestinationConfig struct {
-	Transport           string `yaml:"transport" json:"transport"`                         // "tcp", "tls", "hec", "file", "mock"
-	Host                string `yaml:"host" json:"host"`                                   // Target host or IP
-	Port                int    `yaml:"port" json:"port"`                                   // Target port (e.g., 514, 8088)
-	Path                string `yaml:"path" json:"path"`                                   // HTTP path (e.g., "/services/collector/raw")
-	AuthToken           string `yaml:"auth_token" json:"auth_token"`                       // Bearer / API token (redacted in reports)
-	TLSVerify           bool   `yaml:"tls_verify" json:"tls_verify"`                       // Verify TLS certificates
-	BatchSizeEvents     int    `yaml:"batch_size_events" json:"batch_size_events"`         // Batch flush trigger by count (e.g., 1000 - 5000)
+	Transport           string `yaml:"transport" json:"transport"`                           // "tcp", "tls", "hec", "file", "mock"
+	Host                string `yaml:"host" json:"host"`                                     // Target host or IP
+	Port                int    `yaml:"port" json:"port"`                                     // Target port (e.g., 514, 8088)
+	Path                string `yaml:"path" json:"path"`                                     // HTTP path (e.g., "/services/collector/raw")
+	AuthToken           string `yaml:"auth_token" json:"auth_token"`                         // Bearer / API token (redacted in reports)
+	TLSVerify           bool   `yaml:"tls_verify" json:"tls_verify"`                         // Verify TLS certificates
+	BatchSizeEvents     int    `yaml:"batch_size_events" json:"batch_size_events"`           // Batch flush trigger by count (e.g., 1000 - 5000)
 	BatchFlushTimeoutMs int    `yaml:"batch_flush_timeout_ms" json:"batch_flush_timeout_ms"` // Batch flush trigger by latency (e.g., 100)
-	QueueCapacity       int    `yaml:"queue_capacity" json:"queue_capacity"`               // Bounded ring buffer size (default 50,000)
-	OverflowPolicy      string `yaml:"overflow_policy" json:"overflow_policy"`             // "pause" (lossless) or "drop" (stress)
+	QueueCapacity       int    `yaml:"queue_capacity" json:"queue_capacity"`                 // Bounded ring buffer size (default 50,000)
+	OverflowPolicy      string `yaml:"overflow_policy" json:"overflow_policy"`               // "pause" (lossless) or "drop" (stress)
 }
 
 // ServerConfig controls the embedded dashboard and API server.
@@ -139,6 +139,31 @@ func LoadConfig(path string) (*Config, error) {
 
 // Validate checks internal consistency and safety constraints.
 func (c *Config) Validate() error {
+	if c.Simulation.DurationSeconds < 0 {
+		return fmt.Errorf("duration_seconds cannot be negative")
+	}
+	seen := make(map[string]bool)
+	for _, id := range c.Simulation.ActiveScenarios {
+		switch id {
+		case "T1110.001", "T1046", "T1071.004", "T1059.001", "T1078.004", "T1110.003":
+		default:
+			return fmt.Errorf("unknown scenario %q", id)
+		}
+		if seen[id] {
+			return fmt.Errorf("duplicate scenario %q", id)
+		}
+		seen[id] = true
+	}
+	switch c.Destination.OverflowPolicy {
+	case "":
+		c.Destination.OverflowPolicy = "pause"
+	case "pause", "drop":
+	default:
+		return fmt.Errorf("overflow_policy must be pause or drop")
+	}
+	if c.Destination.QueueCapacity > 10000000 || c.Destination.BatchSizeEvents > 1000000 {
+		return fmt.Errorf("queue or batch size exceeds limit")
+	}
 	if c.Simulation.TargetEPS <= 0 {
 		return fmt.Errorf("target_eps must be greater than 0, got %d", c.Simulation.TargetEPS)
 	}
@@ -181,4 +206,3 @@ func (d *DestinationConfig) BatchDuration() time.Duration {
 	}
 	return time.Duration(d.BatchFlushTimeoutMs) * time.Millisecond
 }
-

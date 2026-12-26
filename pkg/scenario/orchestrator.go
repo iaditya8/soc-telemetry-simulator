@@ -12,7 +12,7 @@ import (
 
 // OrchestratorConfig configures scenario blending and intensity.
 type OrchestratorConfig struct {
-	SuspiciousRatio float64 // e.g. 0.05 for 5% suspicious
+	SuspiciousRatio   float64 // e.g. 0.05 for 5% suspicious
 	EnabledTechniques []string
 }
 
@@ -22,8 +22,8 @@ type Orchestrator struct {
 	fleetMgr   *fleet.FleetManager
 	formatters *Formatters
 
-	mu              sync.Mutex
-	activeScenarios []Scenario
+	mu     sync.Mutex
+	active Scenario
 
 	totalCount      uint64
 	suspiciousCount uint64
@@ -38,11 +38,16 @@ func NewOrchestrator(cfg OrchestratorConfig, fm *fleet.FleetManager, fmts *Forma
 	if cfg.SuspiciousRatio > 1.0 {
 		cfg.SuspiciousRatio = 1.0
 	}
+	if cfg.EnabledTechniques == nil {
+		cfg.EnabledTechniques = []string{TechniqueBruteForce, TechniquePortScan, TechniqueDNSBeaconing, TechniqueObfuscatedCmd, TechniqueCloudAccountCompromise, TechniqueCloudPasswordSpray}
+	}
+	if len(cfg.EnabledTechniques) == 0 {
+		cfg.SuspiciousRatio = 0
+	}
 	return &Orchestrator{
-		cfg:             cfg,
-		fleetMgr:        fm,
-		formatters:      fmts,
-		activeScenarios: make([]Scenario, 0, 16),
+		cfg:        cfg,
+		fleetMgr:   fm,
+		formatters: fmts,
 	}
 }
 
@@ -77,42 +82,50 @@ func (o *Orchestrator) ShouldEmitSuspicious(rng *rand.Rand) bool {
 }
 
 // StepSuspicious steps an active scenario or spawns a new one into the buffer.
-func (o *Orchestrator) StepSuspicious(buf *buffer.ByteBuffer, now time.Time, seq uint64, rng *rand.Rand) {
+func (o *Orchestrator) StepSuspicious(buf *buffer.ByteBuffer, now time.Time, seq uint64, rng *rand.Rand) (string, *fleet.Endpoint) {
 	o.mu.Lock()
-	// Filter out completed scenarios
-	active := make([]Scenario, 0, len(o.activeScenarios))
-	for _, sc := range o.activeScenarios {
-		if !sc.IsCompleted() {
-			active = append(active, sc)
+	defer o.mu.Unlock()
+	if o.active == nil || o.active.IsCompleted() {
+		o.active = o.spawnRandomScenario(rng)
+	}
+	if o.active == nil {
+		return "", nil
+	}
+	o.active.Step(buf, now, seq, rng)
+	id := o.active.TechniqueID()
+	switch sc := o.active.(type) {
+	case *BruteForceScenario:
+		buf.Source = "windows"
+		if sc.targetEndpoint.Role == fleet.RoleLinuxServer {
+			buf.Source = "linux"
 		}
+		return id, sc.targetEndpoint
+	case *PortScanScenario:
+		buf.Source = "paloalto"
+		return id, sc.firewallEP
+	case *DNSBeaconingScenario:
+		buf.Source = "bind9"
+		return id, sc.dnsServer
+	case *ObfuscatedPowerShellScenario:
+		buf.Source = "windows"
+		return id, sc.targetEndpoint
+	case *CloudAccountCompromiseScenario:
+		buf.Source = "cloudtrail"
+		return id, sc.targetEndpoint
+	case *CloudPasswordSprayScenario:
+		buf.Source = "entraid"
+		return id, sc.targetEndpoint
 	}
-	o.activeScenarios = active
-
-	// If no active scenarios, spawn a new attack campaign
-	if len(o.activeScenarios) == 0 {
-		sc := o.spawnRandomScenario(rng)
-		if sc != nil {
-			o.activeScenarios = append(o.activeScenarios, sc)
-		}
-	}
-
-	if len(o.activeScenarios) == 0 {
-		o.mu.Unlock()
-		return
-	}
-
-	// Pick a scenario to step
-	idx := rng.Intn(len(o.activeScenarios))
-	selected := o.activeScenarios[idx]
-	o.mu.Unlock()
-
-	selected.Step(buf, now, seq, rng)
+	return "", nil
 }
 
 func (o *Orchestrator) spawnRandomScenario(rng *rand.Rand) Scenario {
-	roll := rng.Intn(6)
-	switch roll {
-	case 0:
+	ids := o.cfg.EnabledTechniques
+	if len(ids) == 0 {
+		return nil
+	}
+	switch ids[rng.Intn(len(ids))] {
+	case TechniqueBruteForce:
 		// T1110.001 Brute force
 		wks, _ := o.fleetMgr.SampleByRole(fleet.RoleWorkstation)
 		if wks == nil {
@@ -123,7 +136,7 @@ func (o *Orchestrator) spawnRandomScenario(rng *rand.Rand) Scenario {
 		}
 		return NewBruteForceScenario("198.51.100.45", "administrator", wks, 15, o.formatters)
 
-	case 1:
+	case TechniquePortScan:
 		// T1046 Port scan
 		fw, _ := o.fleetMgr.SampleByRole(fleet.RoleFirewall)
 		web, _ := o.fleetMgr.SampleByRole(fleet.RoleWebServer)
@@ -132,7 +145,7 @@ func (o *Orchestrator) spawnRandomScenario(rng *rand.Rand) Scenario {
 		}
 		return NewPortScanScenario("203.0.113.88", web, fw, o.formatters)
 
-	case 2:
+	case TechniqueDNSBeaconing:
 		// T1071.004 DNS C2 Beaconing
 		dns, _ := o.fleetMgr.SampleByRole(fleet.RoleDNSServer)
 		wks, _ := o.fleetMgr.SampleByRole(fleet.RoleWorkstation)
@@ -141,7 +154,7 @@ func (o *Orchestrator) spawnRandomScenario(rng *rand.Rand) Scenario {
 		}
 		return NewDNSBeaconingScenario("darkmesh-c2.cc", wks, dns, 15, o.formatters)
 
-	case 3:
+	case TechniqueObfuscatedCmd:
 		// T1059.001 Obfuscated PowerShell
 		wks, _ := o.fleetMgr.SampleByRole(fleet.RoleWorkstation)
 		if wks == nil {
@@ -152,7 +165,7 @@ func (o *Orchestrator) spawnRandomScenario(rng *rand.Rand) Scenario {
 		}
 		return NewObfuscatedPowerShellScenario(wks, o.formatters)
 
-	case 4:
+	case TechniqueCloudAccountCompromise:
 		// T1078.004 Cloud Account Compromise (AWS CloudTrail)
 		ep, _ := o.fleetMgr.SampleByRole(fleet.RoleCloudAccount)
 		if ep == nil {
@@ -163,7 +176,7 @@ func (o *Orchestrator) spawnRandomScenario(rng *rand.Rand) Scenario {
 		}
 		return NewCloudAccountCompromiseScenario("198.51.100.199", "admin_cloud", ep, 5, o.formatters)
 
-	default:
+	case TechniqueCloudPasswordSpray:
 		// T1110.003 Cloud Password Spraying (Microsoft Entra ID)
 		ep, _ := o.fleetMgr.SampleByRole(fleet.RoleCloudAccount)
 		if ep == nil {
@@ -178,6 +191,7 @@ func (o *Orchestrator) spawnRandomScenario(rng *rand.Rand) Scenario {
 		}
 		return NewCloudPasswordSprayScenario("185.220.101.5", domain, ep, 10, o.formatters)
 	}
+	return nil
 }
 
 // Stats returns generation ratio metrics.

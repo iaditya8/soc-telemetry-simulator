@@ -1,20 +1,12 @@
 # System Architecture & Technical Specification
 
-## 1. Architectural Philosophy & Design Principles
+## 1. Shared run lifecycle
 
-The **SOC Telemetry Simulator** is an enterprise-grade, high-volume telemetry generation and SIEM benchmarking engine written in Go. Its design is governed by five non-negotiable architectural invariants:
-
-1. **Bare-Metal Efficiency:** Zero external hypervisors, zero Docker/Kubernetes containers, and zero external runtime dependencies. Runs as a single statically compiled native binary.
-2. **Zero-Allocation Hot Path:** Zero dynamic memory allocations during steady-state log generation and serialization. Reusable byte buffer pools (`sync.Pool`) eliminate Go garbage collector (GC) pauses at rates exceeding 100,000 Events Per Second (EPS).
-3. **Rigorous Delivery Accounting:** Every event transitions through a 7-state lifecycle model (*Generated*, *Enqueued*, *Submitted*, *Acknowledged*, *Rejected*, *Failed*, *Dropped*). Mathematical conservation equations are verified continuously.
-4. **Log Wire Fidelity (Tier 2):** Synthesizes authentic raw security telemetry strictly conformant to vendor wire schemas (Windows Event XML 2.0, Syslog RFC 3164/5424, PAN-OS 54-column CSV, BIND9 DNS), without wrapping logs in artificial envelopes.
-5. **Secure Local Operation:** Management server and mock ingestion receivers bind strictly to the loopback interface (`127.0.0.1`), with comprehensive secret masking across all APIs and run reports.
-
----
+`pkg/pipeline.New` builds the fleet, queue and counters from validated settings. The CLI and embedded server each call `Run.Execute` once per run. The dashboard reads snapshots from that run. A cancellation stops generation, drains the queue and flushes the final partial batch before reports are written.
 
 ## 2. High-Level System Architecture
 
-The simulator consists of four interconnected subsystems: the **Configuration & Fleet Synthesis Engine**, the **Core Telemetry Generator & MITRE ATT&CK Orchestrator**, the **Universal Forwarding & Delivery Pipeline**, and the **Embedded Management Server & Live Telemetry Hub**.
+The CLI and dashboard use the same fleet, generator, delivery queue and counters.
 
 ```mermaid
 flowchart TD
@@ -24,7 +16,7 @@ flowchart TD
     end
 
     subgraph Generation ["2. Generation & Scenario Pipeline"]
-        EP --> Sched["Bresenham Rate Scheduler<br/>(High-Precision Timer)"]
+        EP --> Sched["Rate scheduler<br/>(10 ms ticks)"]
         Sched --> Orch["Scenario Orchestrator<br/>(Normal vs Suspicious Blending)"]
         Orch --> Benign["Benign Generator<br/>(Routine Activity)"]
         Orch --> Attack["MITRE ATT&CK Engine<br/>(T1110, T1046, T1071, T1059)"]
@@ -34,14 +26,15 @@ flowchart TD
     end
 
     subgraph Forwarding ["3. Forwarding & Delivery Pipeline"]
-        Formatter --> RingQ["Lockless Ring Buffer Queue<br/>(FIFO, Backpressure Policy)"]
-        RingQ --> FwdEngine["Forwarding Engine<br/>(Worker Pool)"]
+        Formatter --> RingQ["Bounded ring buffer<br/>(FIFO, Backpressure Policy)"]
+        RingQ --> FwdEngine["Batch writer"]
         FwdEngine -->|TCP/TLS Stream| DestTCP["Spectra SIEM / Syslog<br/>(Port 5140)"]
-        FwdEngine -->|HTTP/S Batched Gzip| DestHEC["Spectra HEC / Splunk<br/>(Port 8088)"]
+        FwdEngine -->|HTTP/S batches| DestHEC["Spectra HEC / Splunk<br/>(Port 8088)"]
     end
 
     subgraph Accounting ["4. Accounting & Management"]
-        FwdEngine --> Ledger["Accounting Engine & Ring Ledger<br/>(7-State Atomic Invariants)"]
+        FwdEngine --> Ledger["Delivery accounting"]
+        Ledger --> SQLite[Redacted run history]
         Ledger --> Reporter["Report Generator<br/>(HTML, JSON, CSV & Spectra Worksheet)"]
         Ledger --> Hub["Live Telemetry Hub<br/>(WebSocket & SSE Broadcaster)"]
         Hub --> UI["Embedded Single-Page UI<br/>(127.0.0.1:8080)"]
@@ -59,7 +52,7 @@ flowchart TD
 
 ### 3.2 Core Generator Subsystem (`pkg/generator`, `pkg/buffer`)
 - **`Engine`**: Coordinates workers and manages the lifecycle of active simulation runs.
-- **`Scheduler`**: Implements Bresenham rate-pacing algorithms to emit events smoothly across sub-millisecond intervals, preventing transmission bursts while maintaining target EPS.
+- **`Scheduler`**: Uses elapsed 10 ms intervals to distribute integer worker quotas, with bounded catch-up after a missed tick.
 - **`ByteBuffer` & `BufferPool`**: A zero-allocation byte slice management pool. Formatters write directly into pre-allocated memory slabs, formatting integers, timestamps, and strings without intermediate heap allocations (`0 allocs/op`).
 
 ### 3.3 Enterprise Formatter Subsystem (`pkg/formatter`)
@@ -76,59 +69,14 @@ flowchart TD
   - `T1071.004`: Application Layer Protocol (DNS C2 Beaconing) with randomized query subdomains.
   - `T1059.001`: Command and Scripting Interpreter (Obfuscated PowerShell Execution) executing base64 payloads.
 
-### 3.5 Delivery Accounting Subsystem (`pkg/ledger`)
-- **`AccountingEngine`**: Thread-safe atomic counters tracking the 7 delivery states, source breakdowns, scenario tallies, and endpoint distributions.
-- **`RingLedger`**: Compact in-memory circular audit buffer (32 bytes per entry) recording sequence IDs, xxHash64 fingerprints, nanosecond timestamps, and delivery states.
-- **`xxHash64`**: Pure Go, zero-allocation 64-bit non-cryptographic hash for payload deduplication and integrity auditing.
+### 3.5 Queue and delivery
 
-### 3.6 Universal Forwarding Subsystem (`pkg/forwarder`)
-- **`TCPForwarder`**: High-performance streaming client supporting plain TCP and TLS with connection pooling (`TCPConnPool`), newline framing (`\n`), and RFC 5424 / RFC 6587 octet counting. Enforces strict rejection of embedded newlines.
-- **`HECForwarder`**: Splunk HTTP Event Collector client supporting `/services/collector/raw` and `/services/collector/event` endpoints, batch aggregation, gzip compression, and HTTP status code mapping (200 OK -> Acknowledged, 4xx -> Rejected, 5xx -> Failed).
+`RunTo` transfers pooled buffers to a mutex-protected FIFO ring. The queue records admissions before publishing a buffer. In pause mode producers wait for space. In drop mode a full ring releases the incoming buffer and returns an error. A 100 ms heap sample feeds the memory guard.
 
-### 3.7 Management Web Server & Dashboard (`pkg/web`)
-- **`Server`**: Embedded HTTP server listening strictly on `127.0.0.1:8080`.
-- **`TelemetryHub`**: Real-time push broadcaster providing WebSocket (`/ws`, `/api/live/ws`) and Server-Sent Events (`/api/live/stream`) at 10 Hz refresh rates.
-- **Embedded SPA**: Vanilla ES6 JavaScript, modern CSS, and HTML embedded directly into the Go binary (`//go:embed ui/*`), providing complete offline fleet management, preflight verification, live gauges, and report downloads.
+The run owns batch limits, a flush timer, and per-source counts for the outstanding batch. The destination client copies each record into its writer before the buffer returns to the pool. The run resolves the batch after the flush. A fatal error stops producers and marks remaining queued records aborted.
 
----
+### 3.6 Accounting, reports and web control
 
-## 4. End-to-End Event Lifecycle & State Machine
+The accounting engine tracks lifecycle counts per source plus generated totals per endpoint and scenario. The web hub samples the same counters and queue every 250 ms. See [delivery reconciliation](METRICS_AND_RECONCILIATION.md) for the final checks.
 
-Every telemetry event passes through a deterministic sequence of state transitions:
-
-```mermaid
-stateDiagram-v2
-    [*] --> Generated: Formatted in Pooled ByteBuffer
-    Generated --> Enqueued: Placed in RingBuffer Queue
-    Generated --> Dropped: Queue Overflow (DropNewest/DropOldest)
-    
-    Enqueued --> Submitted: Dequeued & Sent to Network Adapter
-    
-    Submitted --> Acknowledged: TCP Flush / HTTP 200 OK
-    Submitted --> Rejected: HTTP 400/403 (Invalid Format/Auth)
-    Submitted --> Failed: Connection Error / Timeout / 5xx
-    Submitted --> Retrying: Network Glitch (Exponential Backoff)
-    Retrying --> Submitted: Retry Attempt
-    
-    Acknowledged --> [*]
-    Rejected --> [*]
-    Failed --> [*]
-    Dropped --> [*]
-```
-
-### Mathematical Conservation Invariants
-The `AccountingEngine` continuously enforces the following mathematical laws:
-$$\text{TotalGenerated} = \text{TotalNormal} + \text{TotalSuspicious}$$
-$$\text{TotalEnqueued} + \text{TotalDropped} \le \text{TotalGenerated}$$
-$$\text{TotalSubmitted} \le \text{TotalEnqueued}$$
-$$\text{TotalAcknowledged} + \text{TotalRejected} + \text{TotalFailed} + \text{TotalUnknown} \le \text{TotalSubmitted}$$
-
----
-
-## 5. Memory Management & Zero-Allocation Ring Buffer Model
-
-At rates exceeding 100,000 EPS, traditional object allocation would create massive GC pause spikes. The simulator prevents this using three memory techniques:
-
-1. **Pooled ByteBuffers:** Formatter routines take a pointer to a pre-allocated `ByteBuffer` borrowed from a global `sync.Pool`. Once transmitted or queued, the buffer is released back to the pool.
-2. **In-Place Formatting:** Integers, IP addresses, and timestamps are formatted using byte-level math and lookup tables without calling `fmt.Sprintf` or creating intermediate strings.
-3. **Fixed-Size Ring Buffers:** The queue and audit ledger use pre-allocated contiguous arrays, guaranteeing $O(1)$ enqueue/dequeue operations and zero runtime heap growth. Peak observed heap memory during 100k EPS operation is **4.12 MB**, well below the 500 MB budget ceiling.
+`pkg/report` saves the latest HTML, JSON and CSV files. When enabled, SQLite stores one redacted JSON summary per run keyed by run ID. The benchmark uses a separate disposable database for raw indexed payloads, described in [benchmark results](../BENCHMARK_RESULTS.md).

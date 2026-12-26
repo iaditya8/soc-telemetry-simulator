@@ -28,6 +28,11 @@ const (
 
 // LiveTelemetryPacket holds instantaneous real-time metrics broadcast to connected dashboards.
 type LiveTelemetryPacket struct {
+	TotalAborted      uint64                     `json:"total_aborted"`
+	TotalUnknown      uint64                     `json:"total_unknown"`
+	Error             string                     `json:"error"`
+	TargetEPS         int                        `json:"target_eps"`
+	ByScenario        map[string]uint64          `json:"by_scenario"`
 	RunID             string                     `json:"run_id"`
 	State             RunState                   `json:"state"`
 	Timestamp         time.Time                  `json:"timestamp"`
@@ -73,9 +78,10 @@ type TelemetryHub struct {
 	stopChan      chan struct{}
 	clientCount   int64
 
-	server      *Server
-	lastSample  time.Time
-	lastAckSnap uint64
+	server        *Server
+	lastSample    time.Time
+	lastGenerated uint64
+	lastRunID     string
 }
 
 // NewTelemetryHub creates a new streaming hub connected to the given Server.
@@ -148,12 +154,25 @@ func (h *TelemetryHub) generateSnapshot() LiveTelemetryPacket {
 	st := s.state
 	runID := s.currentRunID
 	targetDur := s.activeConfig.Simulation.DurationSeconds
-	start := s.startTime
+	start, end := s.runStart, s.runEnd
+	runErr := s.runErr
+	capacity := s.activeConfig.Destination.QueueCapacity
+	target := s.activeConfig.Simulation.TargetEPS
+	run := s.current
 	acct := s.accounting
 	s.mu.RUnlock()
 
 	now := time.Now()
 	elapsed := now.Sub(start).Seconds()
+	if start.IsZero() {
+		elapsed = 0
+	} else if !end.IsZero() {
+		elapsed = end.Sub(start).Seconds()
+	}
+	depth := 0
+	if run != nil {
+		depth = run.Queue.Len()
+	}
 	remaining := -1.0
 	if targetDur > 0 {
 		rem := float64(targetDur) - elapsed
@@ -169,13 +188,18 @@ func (h *TelemetryHub) generateSnapshot() LiveTelemetryPacket {
 	}
 
 	// Calculate instant EPS
+	if h.lastRunID != runID {
+		h.lastRunID = runID
+		h.lastSample = start
+		h.lastGenerated = 0
+	}
 	deltaSec := now.Sub(h.lastSample).Seconds()
 	var instantEPS float64
-	if deltaSec > 0 && snap.TotalAcknowledged >= h.lastAckSnap {
-		instantEPS = float64(snap.TotalAcknowledged-h.lastAckSnap) / deltaSec
+	if deltaSec > 0 && snap.TotalGenerated >= h.lastGenerated {
+		instantEPS = float64(snap.TotalGenerated-h.lastGenerated) / deltaSec
 	}
 	h.lastSample = now
-	h.lastAckSnap = snap.TotalAcknowledged
+	h.lastGenerated = snap.TotalGenerated
 
 	bySrc := make(map[string]SourceTelemetry)
 	for k, v := range snap.BySourceFamily {
@@ -205,9 +229,14 @@ func (h *TelemetryHub) generateSnapshot() LiveTelemetryPacket {
 		TotalFailed:       snap.TotalFailed,
 		TotalDropped:      snap.TotalDropped,
 		TotalRetries:      snap.TotalRetries,
-		QueueDepth:        0,
-		QueueCapacity:     50000,
-		QueueFillPct:      0.0,
+		QueueDepth:        depth,
+		TotalUnknown:      snap.TotalUnknown,
+		TotalAborted:      snap.TotalAborted,
+		ByScenario:        snap.ByScenario,
+		Error:             runErr,
+		TargetEPS:         target,
+		QueueCapacity:     capacity,
+		QueueFillPct:      100 * float64(depth) / float64(max(capacity, 1)),
 		BySource:          bySrc,
 		MemAllocMB:        float64(m.Alloc) / (1024 * 1024),
 		NumGoroutine:      runtime.NumGoroutine(),

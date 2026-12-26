@@ -31,19 +31,20 @@ type ActiveUser struct {
 
 // Endpoint represents a simulated enterprise node with full identity context.
 type Endpoint struct {
-	ID             string          `json:"id"`
-	Hostname       string          `json:"hostname"`
-	Domain         string          `json:"domain"`
-	IP             net.IP          `json:"ip"`
-	IPStr          string          `json:"ip_str"`
-	MAC            net.HardwareAddr`json:"mac"`
-	Role           Role            `json:"role"`
-	OSFamily       string          `json:"os_family"`
-	OSVersion      string          `json:"os_version"`
-	Department     string          `json:"department"`
-	ActiveUsers    []ActiveUser    `json:"active_users"`
-	EnabledSources []string        `json:"enabled_sources"`
-	Weight         float64         `json:"weight"`
+	Ordinal        uint32           `json:"ordinal"`
+	ID             string           `json:"id"`
+	Hostname       string           `json:"hostname"`
+	Domain         string           `json:"domain"`
+	IP             net.IP           `json:"ip"`
+	IPStr          string           `json:"ip_str"`
+	MAC            net.HardwareAddr `json:"mac"`
+	Role           Role             `json:"role"`
+	OSFamily       string           `json:"os_family"`
+	OSVersion      string           `json:"os_version"`
+	Department     string           `json:"department"`
+	ActiveUsers    []ActiveUser     `json:"active_users"`
+	EnabledSources []string         `json:"enabled_sources"`
+	Weight         float64          `json:"weight"`
 
 	// Thread-safe state progression counters
 	currentPID     uint32
@@ -87,4 +88,3 @@ func (e *Endpoint) PrimaryUser() ActiveUser {
 		LogonTime: time.Now().UTC().Add(-8 * time.Hour),
 	}
 }
-

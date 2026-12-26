@@ -23,12 +23,15 @@ var bufferPool = sync.Pool{
 
 // ByteBuffer provides high-performance, zero-allocation byte appending methods.
 type ByteBuffer struct {
-	buf []byte
+	// Source is carried through the queue, never serialized into vendor payloads.
+	Source string
+	buf    []byte
 }
 
 // GetBuffer retrieves a recycled ByteBuffer from the global pool.
 func GetBuffer() *ByteBuffer {
 	b := bufferPool.Get().(*ByteBuffer)
+	b.Source = ""
 	b.Reset()
 	return b
 }

@@ -18,6 +18,7 @@ type AccountingSnapshot struct {
 	TotalFailed       uint64
 	TotalUnknown      uint64
 	TotalDropped      uint64
+	TotalAborted      uint64
 	TotalRetries      uint64
 
 	BySourceFamily map[string]SourceBreakdown
@@ -33,7 +34,9 @@ type SourceBreakdown struct {
 	Acknowledged uint64
 	Rejected     uint64
 	Failed       uint64
+	Unknown      uint64
 	Dropped      uint64
+	Aborted      uint64
 	Retries      uint64
 }
 
@@ -50,6 +53,7 @@ type AccountingEngine struct {
 	failed       uint64
 	unknown      uint64
 	dropped      uint64
+	aborted      uint64
 	retries      uint64
 
 	mu         sync.RWMutex
@@ -73,6 +77,7 @@ func (a *AccountingEngine) RecordGenerated(source string, scenario string, endpo
 		return
 	}
 
+	a.mu.Lock()
 	atomic.AddUint64(&a.generated, count)
 	if class == ClassSuspicious {
 		atomic.AddUint64(&a.suspicious, count)
@@ -80,7 +85,6 @@ func (a *AccountingEngine) RecordGenerated(source string, scenario string, endpo
 		atomic.AddUint64(&a.normal, count)
 	}
 
-	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	// Source family breakdown
@@ -115,9 +119,9 @@ func (a *AccountingEngine) RecordEnqueued(source string, count uint64) {
 	if count == 0 {
 		return
 	}
+	a.mu.Lock()
 	atomic.AddUint64(&a.enqueued, count)
 
-	a.mu.Lock()
 	if sb, ok := a.bySource[source]; ok {
 		sb.Enqueued += count
 	}
@@ -129,9 +133,9 @@ func (a *AccountingEngine) RecordSubmitted(source string, count uint64) {
 	if count == 0 {
 		return
 	}
+	a.mu.Lock()
 	atomic.AddUint64(&a.submitted, count)
 
-	a.mu.Lock()
 	if sb, ok := a.bySource[source]; ok {
 		sb.Submitted += count
 	}
@@ -143,9 +147,9 @@ func (a *AccountingEngine) RecordAcknowledged(source string, count uint64) {
 	if count == 0 {
 		return
 	}
+	a.mu.Lock()
 	atomic.AddUint64(&a.acknowledged, count)
 
-	a.mu.Lock()
 	if sb, ok := a.bySource[source]; ok {
 		sb.Acknowledged += count
 	}
@@ -157,9 +161,9 @@ func (a *AccountingEngine) RecordRejected(source string, count uint64) {
 	if count == 0 {
 		return
 	}
+	a.mu.Lock()
 	atomic.AddUint64(&a.rejected, count)
 
-	a.mu.Lock()
 	if sb, ok := a.bySource[source]; ok {
 		sb.Rejected += count
 	}
@@ -171,9 +175,9 @@ func (a *AccountingEngine) RecordFailed(source string, count uint64) {
 	if count == 0 {
 		return
 	}
+	a.mu.Lock()
 	atomic.AddUint64(&a.failed, count)
 
-	a.mu.Lock()
 	if sb, ok := a.bySource[source]; ok {
 		sb.Failed += count
 	}
@@ -181,11 +185,17 @@ func (a *AccountingEngine) RecordFailed(source string, count uint64) {
 }
 
 // RecordUnknown tallies events whose outcome cannot be determined (e.g. fire-and-forget UDP).
-func (a *AccountingEngine) RecordUnknown(count uint64) {
+func (a *AccountingEngine) RecordUnknown(count uint64) { a.RecordUnknownSource("", count) }
+func (a *AccountingEngine) RecordUnknownSource(source string, count uint64) {
 	if count == 0 {
 		return
 	}
+	a.mu.Lock()
 	atomic.AddUint64(&a.unknown, count)
+	if sb := a.bySource[source]; sb != nil {
+		sb.Unknown += count
+	}
+	a.mu.Unlock()
 }
 
 // RecordDropped tallies events dropped locally due to queue overflow backpressure.
@@ -193,13 +203,21 @@ func (a *AccountingEngine) RecordDropped(source string, count uint64) {
 	if count == 0 {
 		return
 	}
+	a.mu.Lock()
 	atomic.AddUint64(&a.dropped, count)
 
-	a.mu.Lock()
 	if sb, ok := a.bySource[source]; ok {
 		sb.Dropped += count
 	}
 	a.mu.Unlock()
+}
+
+// RecordAborted counts queued events that never reached the forwarder after a fatal error.
+func (a *AccountingEngine) RecordAborted(source string, count uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.aborted += count
+	a.bySource[source].Aborted += count
 }
 
 // RecordRetry records a network retry attempt. Crucially, retries DO NOT inflate TotalGenerated.
@@ -207,9 +225,9 @@ func (a *AccountingEngine) RecordRetry(source string, count uint64) {
 	if count == 0 {
 		return
 	}
+	a.mu.Lock()
 	atomic.AddUint64(&a.retries, count)
 
-	a.mu.Lock()
 	if sb, ok := a.bySource[source]; ok {
 		sb.Retries += count
 	}
@@ -288,9 +306,35 @@ func (a *AccountingEngine) Snapshot() AccountingSnapshot {
 		TotalFailed:       atomic.LoadUint64(&a.failed),
 		TotalUnknown:      atomic.LoadUint64(&a.unknown),
 		TotalDropped:      atomic.LoadUint64(&a.dropped),
+		TotalAborted:      a.aborted,
 		TotalRetries:      atomic.LoadUint64(&a.retries),
 		BySourceFamily:    sources,
 		ByScenario:        scenarios,
 		ByEndpoint:        endpoints,
 	}
+}
+
+// ValidateFinal requires a drained queue and a terminal outcome for every submission.
+func (s AccountingSnapshot) ValidateFinal() error {
+	if s.TotalGenerated != s.TotalNormal+s.TotalSuspicious || s.TotalGenerated != s.TotalEnqueued+s.TotalDropped ||
+		s.TotalEnqueued != s.TotalSubmitted+s.TotalAborted || s.TotalSubmitted != s.TotalAcknowledged+s.TotalRejected+s.TotalFailed+s.TotalUnknown {
+		return fmt.Errorf("incomplete delivery accounting for %d events", s.TotalGenerated)
+	}
+	var sources, endpoints, scenarios uint64
+	for _, n := range s.ByEndpoint {
+		endpoints += n
+	}
+	for _, n := range s.ByScenario {
+		scenarios += n
+	}
+	for source, b := range s.BySourceFamily {
+		sources += b.Generated
+		if b.Generated != b.Enqueued+b.Dropped || b.Enqueued != b.Submitted+b.Aborted || b.Submitted != b.Acknowledged+b.Rejected+b.Failed+b.Unknown {
+			return fmt.Errorf("incomplete delivery accounting for %s", source)
+		}
+	}
+	if sources != s.TotalGenerated || endpoints != s.TotalGenerated || scenarios != s.TotalSuspicious {
+		return fmt.Errorf("source, endpoint or scenario totals do not reconcile")
+	}
+	return nil
 }

@@ -15,13 +15,26 @@ import (
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/ledger"
 )
 
-// RunReportData contains all metadata, configuration, and ledger metrics for post-run reporting.
+// Benchmark contains the loopback receiver and independent index readback measurements.
+type Benchmark struct {
+	Received, Indexed         uint64
+	SampledPeakHeapMiB        float64
+	GCCycles                  uint32
+	SentSHA256, IndexedSHA256 string
+	IndexedEPS                float64
+	ContentMatch              bool
+	Passed                    bool
+}
+
 type RunReportData struct {
+	Benchmark        *Benchmark                `json:"benchmark,omitempty"`
+	Error            string                    `json:"error,omitempty"`
+	DurationSeconds  float64                   `json:"duration_seconds"`
 	RunID            string                    `json:"run_id"`
 	SimulatorVersion string                    `json:"simulator_version"`
 	StartTime        time.Time                 `json:"start_time"`
 	EndTime          time.Time                 `json:"end_time"`
-	Duration         time.Duration             `json:"duration_seconds"`
+	Duration         time.Duration             `json:"duration_ns"`
 	TargetEPS        int                       `json:"target_eps"`
 	ActualEPS        float64                   `json:"actual_eps"`
 	TotalEndpoints   int                       `json:"total_endpoints"`
@@ -46,7 +59,7 @@ func BuildWorksheetRows(data RunReportData) []WorksheetRow {
 			Metric:         "Total Telemetry Events",
 			GroundTruth:    data.Accounting.TotalAcknowledged,
 			SpectraMapping: "count() overall in index=telemetry",
-			Notes:          "Total events acknowledged by Spectra forwarder",
+			Notes:          "Events accepted by the HTTP gateway",
 		},
 		{
 			Category:       "Classification",
@@ -71,7 +84,7 @@ func BuildWorksheetRows(data RunReportData) []WorksheetRow {
 			Metric:         fmt.Sprintf("Source: %s", source),
 			GroundTruth:    stats.Acknowledged,
 			SpectraMapping: fmt.Sprintf("source_type=%s", source),
-			Notes:          fmt.Sprintf("Confirmed receipt for %s", source),
+			Notes:          fmt.Sprintf("HTTP acknowledgements for %s", source),
 		})
 	}
 
@@ -100,6 +113,7 @@ func RedactSecrets(cfg config.Config) config.Config {
 
 // GenerateJSON produces an immutable machine-readable JSON summary of the run.
 func GenerateJSON(data RunReportData) ([]byte, error) {
+	data.DurationSeconds = data.Duration.Seconds()
 	data.ConfigSnapshot = RedactSecrets(data.ConfigSnapshot)
 	return json.MarshalIndent(data, "", "  ")
 }
@@ -120,6 +134,16 @@ func GenerateCSV(data RunReportData) ([]byte, error) {
 	_ = w.Write([]string{"ActualEPS", fmt.Sprintf("%.2f", data.ActualEPS)})
 	_ = w.Write([]string{""})
 
+	if data.Error != "" {
+		_ = w.Write([]string{"Error", data.Error})
+	}
+	if b := data.Benchmark; b != nil {
+		_ = w.Write([]string{"Received", strconv.FormatUint(b.Received, 10)})
+		_ = w.Write([]string{"Indexed", strconv.FormatUint(b.Indexed, 10)})
+		_ = w.Write([]string{"IndexedEPS", fmt.Sprintf("%.2f", b.IndexedEPS)})
+		_ = w.Write([]string{"ContentMatch", strconv.FormatBool(b.ContentMatch)})
+		_ = w.Write([]string{"Passed", strconv.FormatBool(b.Passed)})
+	}
 	// Section: Delivery State Accounting
 	_ = w.Write([]string{"# Delivery State Accounting", "Count"})
 	_ = w.Write([]string{"Generated", strconv.FormatUint(data.Accounting.TotalGenerated, 10)})
@@ -130,6 +154,8 @@ func GenerateCSV(data RunReportData) ([]byte, error) {
 	_ = w.Write([]string{"Acknowledged", strconv.FormatUint(data.Accounting.TotalAcknowledged, 10)})
 	_ = w.Write([]string{"Rejected", strconv.FormatUint(data.Accounting.TotalRejected, 10)})
 	_ = w.Write([]string{"Failed", strconv.FormatUint(data.Accounting.TotalFailed, 10)})
+	_ = w.Write([]string{"Unknown", strconv.FormatUint(data.Accounting.TotalUnknown, 10)})
+	_ = w.Write([]string{"Aborted", strconv.FormatUint(data.Accounting.TotalAborted, 10)})
 	_ = w.Write([]string{"Dropped", strconv.FormatUint(data.Accounting.TotalDropped, 10)})
 	_ = w.Write([]string{"Retries", strconv.FormatUint(data.Accounting.TotalRetries, 10)})
 	_ = w.Write([]string{""})
@@ -207,13 +233,15 @@ const HTMLReportTemplate = `<!DOCTYPE html>
 </style>
 </head>
 <body>
+{{if .Error}}<p>Run error — {{.Error}}</p>{{end}}
+{{with .Benchmark}}<p>Isolated index · {{.Received}} received · {{.Indexed}} indexed · {{printf "%.1f" .IndexedEPS}} indexed EPS · passed {{.Passed}}</p>{{end}}
 <div class="container">
   <header>
     <div class="logo">
       <h1>SOC Telemetry Simulator</h1>
       <p>Post-Run Audit & Spectra SIEM Manual Reconciliation Worksheet | Run ID: {{.RunID}}</p>
     </div>
-    <div class="badge">Run Completed</div>
+    <div class="badge">{{if .Error}}Run failed{{else}}Run completed{{end}}</div>
   </header>
 
   <div class="kpi-grid">
@@ -223,12 +251,12 @@ const HTMLReportTemplate = `<!DOCTYPE html>
       <div class="kpi-sub">Exact simulator ground truth</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-title">Acknowledged by Spectra</div>
+      <div class="kpi-title">HTTP acknowledgements</div>
       <div class="kpi-value">{{.Accounting.TotalAcknowledged}}</div>
       <div class="kpi-sub">{{.Accounting.TotalSubmitted}} submitted to wire</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-title">Observed Throughput</div>
+      <div class="kpi-title">Average generation rate</div>
       <div class="kpi-value">{{printf "%.0f" .ActualEPS}} EPS</div>
       <div class="kpi-sub">Target: {{.TargetEPS}} EPS</div>
     </div>
@@ -251,9 +279,11 @@ const HTMLReportTemplate = `<!DOCTYPE html>
         <tr><td>Suspicious / Threat</td><td>{{.Accounting.TotalSuspicious}}</td><td>{{printf "%.1f" (ratio .Accounting.TotalSuspicious .Accounting.TotalGenerated)}}%</td><td>ATT&CK scenario traffic</td></tr>
         <tr><td>Enqueued</td><td>{{.Accounting.TotalEnqueued}}</td><td>{{printf "%.1f" (ratio .Accounting.TotalEnqueued .Accounting.TotalGenerated)}}%</td><td>Events buffered in transmission queue</td></tr>
         <tr><td>Submitted</td><td>{{.Accounting.TotalSubmitted}}</td><td>{{printf "%.1f" (ratio .Accounting.TotalSubmitted .Accounting.TotalGenerated)}}%</td><td>Events transmitted over network wire</td></tr>
-        <tr><td>Acknowledged</td><td>{{.Accounting.TotalAcknowledged}}</td><td>{{printf "%.1f" (ratio .Accounting.TotalAcknowledged .Accounting.TotalGenerated)}}%</td><td>Confirmed received by Spectra (HTTP 200 / TCP ACK)</td></tr>
+        <tr><td>Acknowledged</td><td>{{.Accounting.TotalAcknowledged}}</td><td>{{printf "%.1f" (ratio .Accounting.TotalAcknowledged .Accounting.TotalGenerated)}}%</td><td>Accepted by the HTTP receiver</td></tr>
         <tr><td>Rejected</td><td>{{.Accounting.TotalRejected}}</td><td>{{printf "%.1f" (ratio .Accounting.TotalRejected .Accounting.TotalGenerated)}}%</td><td>Rejected by receiver (HTTP 4xx / auth failure)</td></tr>
         <tr><td>Failed</td><td>{{.Accounting.TotalFailed}}</td><td>{{printf "%.1f" (ratio .Accounting.TotalFailed .Accounting.TotalGenerated)}}%</td><td>Transmission failures (HTTP 5xx / socket drop)</td></tr>
+        <tr><td>Aborted</td><td>{{.Accounting.TotalAborted}}</td><td>—</td><td>Queued when forwarding failed</td></tr>
+        <tr><td>Unknown</td><td>{{.Accounting.TotalUnknown}}</td><td>—</td><td>No application acknowledgement</td></tr>
         <tr><td>Dropped</td><td>{{.Accounting.TotalDropped}}</td><td>{{printf "%.1f" (ratio .Accounting.TotalDropped .Accounting.TotalGenerated)}}%</td><td>Evicted locally under backpressure saturation</td></tr>
         <tr><td>Retries</td><td>{{.Accounting.TotalRetries}}</td><td>N/A</td><td>Network retry attempts (does not inflate generated count)</td></tr>
       </tbody>
