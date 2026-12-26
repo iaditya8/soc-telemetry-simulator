@@ -1,17 +1,16 @@
-# Performance Benchmarks & Hardware Resource Assessment
+# Performance measurement guide
 
-## 1. Executive Summary & Verification Statement
+See [the current isolated benchmark](../BENCHMARK_RESULTS.md) for the reproducible command, measured indexed EPS, memory sampling and the validation criteria. The [sample JSON](benchmark-sample.json) includes source, endpoint and scenario totals.
 
-This document certifies the performance characteristics of the **SOC Telemetry Simulator** based strictly on empirical measurements conducted on bare-metal commodity developer hardware.
+## Interpreting component benchmarks
 
-**Key Validated Capabilities:**
-- **In-Memory Core Generation:** Sustained **1,845,358 EPS** (1.84M EPS) with **0 allocs/op**.
-- **Hardware Validation Run (`-mode benchmark`):** Sustained **99,944.8 EPS (99.94% precision)** at a target of 100,000 EPS.
-- **Peak Heap Memory Usage:** **4.12 MB**, strictly bounded well below the **500 MB budget ceiling**.
-- **Zero GC Pauses:** **0 heap allocations per operation** on all critical log generation and serialization hot paths.
-- **Forwarding Pipeline Throughput:** Loopback streaming TCP achieves **8.46M EPS**; batched Splunk HEC achieves **4.45M EPS**.
+```powershell
+go test -run '^$' -bench . -benchmem ./pkg/generator ./pkg/formatter ./pkg/forwarder ./pkg/ledger
+```
 
----
+Individual benchmarks isolate operations such as formatting a single record or buffering a TCP write. Compare them under the same workload and platform. Their rates cannot be combined into an indexed EPS estimate.
+
+The historical tables below predate the shared pipeline. The earlier CLI benchmark consumed buffers in memory and supplied no receiver or index evidence.
 
 ## 2. Benchmark Test Environment
 
@@ -72,50 +71,3 @@ Every formatter formats directly into pooled byte buffers without string concate
 | `RingLedger` | Monotonic 32-byte circular ledger | 484.1 ns/op | **2,065,688 records/s**| **0 allocs/op** |
 
 ---
-
-## 4. End-to-End Stress Test: 100,000 EPS Hardware Benchmark
-
-The continuous end-to-end benchmark was executed via `soc-sim -mode benchmark -eps 100000 -duration 5`:
-
-```text
-========================================================================
-                 100,000 EPS HARDWARE VALIDATION REPORT                 
-========================================================================
- Target Throughput    : 100,000 EPS
- Observed Throughput  : 99,944.8 EPS (99.94% precision)
- Total Events         : 500,000 events
- Elapsed Time         : 5.00 seconds
- Peak Heap Memory     : 4.12 MB (<500 MB Guardrail PASS)
- Total GC Cycles      : 4
- Invariant Check      : true (Zero Dropped / Zero Leaks)
- Hardware Status      : VALIDATED — 100,000+ EPS CAPABILITY CONFIRMED
-========================================================================
-```
-
-### Resource Utilization Breakdown:
-- **Logical Fleet:** 250 simulated endpoints across 5 subnets.
-- **Active Source Families:** All 4 families active (Windows XML 40%, Linux Syslog 30%, Palo Alto CSV 20%, BIND9 DNS 10%).
-- **Adversary Traffic Proportion:** 15% MITRE ATT&CK attacks blended with 85% normal enterprise baseline.
-- **CPU Utilization:** Approximately 18–24% across all 16 logical cores during the 100,000 EPS run.
-- **Queue Behavior:** 0 dropped events; queue depth remained under 5% of ring buffer capacity due to consumer drain rate.
-- **Memory Growth:** Flatline memory curve; peak heap reached 4.12 MB and remained stable.
-
----
-
-## 5. Memory Stress Test (1,000,000 Events Cap Verification)
-
-Executed via `TestMemoryStress500MBCap`:
-- **Synthesized Events:** 1,000,000 complete raw security events.
-- **Final Heap Alloc:** **1.08 MB**.
-- **OS Virtual Memory (Sys):** **12.14 MB**.
-- **Total Runtime GC Pauses:** **0**.
-- **Duration:** 0.48 seconds.
-- **Result:** Successfully validated compliance with the **<500 MB RAM budget ceiling** (utilizing less than 3% of the allowable limit).
-
----
-
-## 6. Bottleneck Analysis & Scalability Boundaries
-
-1. **Format-Level Serialization:** Windows Event XML (Event 4624) is the most computationally intensive formatter (3,203 ns/op) due to its extensive XML tag structure (1,800+ bytes per event). In contrast, BSD Syslog formats in 166.8 ns/op.
-2. **Network Loopback Socket Buffer Limits:** When streaming beyond 200,000 EPS across Windows loopback TCP sockets, OS-level TCP send buffers (`SO_SNDBUF`) require tuning to prevent backpressure stalls.
-3. **Consumer Drain Rate:** When forwarding to a remote SIEM over WAN, the SIEM ingestion rate will typically be the limiting factor. The simulator's ring buffer gracefully applies backpressure (`DropOldest` or `DropNewest`) without leaking memory.

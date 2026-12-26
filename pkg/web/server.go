@@ -23,6 +23,7 @@ import (
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/fleet"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/formatter"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/ledger"
+	"github.com/iaditya8/soc-telemetry-simulator/pkg/pipeline"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/report"
 )
 
@@ -37,10 +38,12 @@ const (
 	StateRunning   RunState = "RUNNING"
 	StateStopping  RunState = "STOPPING"
 	StateCompleted RunState = "COMPLETED"
+	StateFailed    RunState = "FAILED"
 )
 
 // ServerConfig defines configuration parameters for the embedded HTTP server.
 type ServerConfig struct {
+	Defaults   *config.Config
 	BindAddr   string // default "127.0.0.1:8080"
 	ReportsDir string // default "./reports"
 }
@@ -55,10 +58,14 @@ func DefaultServerConfig() ServerConfig {
 
 // Server provides the embedded management HTTP server and REST control API.
 type Server struct {
-	cfg        ServerConfig
-	httpServer *http.Server
-	listener   net.Listener
-	startTime  time.Time
+	cfg              ServerConfig
+	httpServer       *http.Server
+	listener         net.Listener
+	startTime        time.Time
+	runStart, runEnd time.Time
+	runErr           string
+	current          *pipeline.Run
+	shuttingDown     bool
 
 	mu           sync.RWMutex
 	state        RunState
@@ -82,7 +89,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		host = cfg.BindAddr
 	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "" {
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 		return nil, fmt.Errorf("security violation: management server must bind strictly to loopback (127.0.0.1), got %q", host)
 	}
 
@@ -92,6 +99,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	// Initialize default fleet
 	defaultCfg := config.DefaultConfig()
+	if cfg.Defaults != nil {
+		copy := *cfg.Defaults
+		defaultCfg = &copy
+	} else {
+		defaultCfg.Ledger.DatabasePath = filepath.Join(cfg.ReportsDir, "soc_simulator.db")
+		defaultCfg.Destination.Transport = "mock"
+	}
+	defaultCfg.Ledger.ReportOutputDir = cfg.ReportsDir
 	fm, err := fleet.NewFleetManager(defaultCfg.Simulation.RandomSeed)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize fleet manager: %w", err)
@@ -114,7 +129,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	s.registerRoutes(mux)
 
 	s.httpServer = &http.Server{
-		Handler:      mux,
+		Handler:      http.NewCrossOriginProtection().Handler(mux),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 		IdleTimeout:  30 * time.Second,
@@ -127,6 +142,28 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// API routes
 	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		cfg := s.activeConfig
+		s.mu.RUnlock()
+		cfg.Destination.AuthToken = ""
+		writeJSON(w, 200, cfg)
+	})
+	mux.HandleFunc("GET /api/history", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		cfg := s.activeConfig.Ledger
+		s.mu.RUnlock()
+		if !cfg.EnableSQLite {
+			writeJSON(w, 200, []any{})
+			return
+		}
+		runs, err := report.History(cfg.DatabasePath)
+		if err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, runs)
+	})
 	mux.HandleFunc("/api/fleet", s.handleFleet)
 	mux.HandleFunc("/api/fleet/bulk", s.handleFleetBulk)
 	mux.HandleFunc("/api/catalog", s.handleCatalog)
@@ -185,6 +222,8 @@ func (s *Server) URL() string {
 // Shutdown gracefully terminates the HTTP server and stops any active run.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
+	s.shuttingDown = true
+	done := s.simDone
 	if s.cancelSim != nil {
 		s.cancelSim()
 	}
@@ -194,7 +233,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.hub.Close()
 	}
 
-	return s.httpServer.Shutdown(ctx)
+	err := s.httpServer.Shutdown(ctx)
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return err
 }
 
 // Helper to write JSON response
@@ -218,6 +265,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.RLock()
 	st := s.state
+	msg := s.runErr
 	runID := s.currentRunID
 	s.mu.RUnlock()
 
@@ -226,6 +274,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":         "ok",
+		"run_error":      msg,
 		"version":        "1.0.0",
 		"run_state":      st,
 		"current_run_id": runID,
@@ -311,7 +360,7 @@ func (s *Server) handleFleetBulk(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.state == StateRunning {
+	if s.state == StateRunning || s.state == StateStopping || s.shuttingDown {
 		writeError(w, http.StatusConflict, "cannot modify fleet while simulation is running")
 		return
 	}
@@ -339,6 +388,7 @@ func (s *Server) handleFleetBulk(w http.ResponseWriter, r *http.Request) {
 
 	s.fleetMgr = fm
 	s.activeConfig.Fleet = fleetCfg
+	s.activeConfig.Simulation.RandomSeed = req.Seed
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"message": "fleet generated successfully",
@@ -406,7 +456,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 			{"id": "T1078.004", "name": "Valid Accounts: Cloud Accounts Compromise", "family": "aws_cloudtrail", "description": "AWS Console Login failure bursts followed by success and IAM administrator privilege escalation."},
 			{"id": "T1110.003", "name": "Password Spraying: Cloud Identity", "family": "azure_entraid", "description": "Horizontal password spray across multiple corporate Microsoft Entra ID accounts from foreign anonymous IPs."},
 		},
-		"forwarders": []string{"tcp", "splunk_hec", "file"},
+		"forwarders": []string{"tcp", "tls", "hec", "splunk_hec", "http", "fluentbit", "mock", "file"},
 	}
 
 	writeJSON(w, http.StatusOK, catalog)
@@ -422,53 +472,50 @@ func (s *Server) handleRunStart(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.state == StateRunning {
+	if s.state == StateRunning || s.state == StateStopping || s.shuttingDown {
 		writeError(w, http.StatusConflict, "simulation is already running")
 		return
 	}
 
-	var reqConfig config.Config
-	if r.Body != nil && r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&reqConfig); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid configuration payload: "+err.Error())
+	reqConfig := s.activeConfig
+	reqConfig.Simulation.ActiveScenarios = append([]string{}, reqConfig.Simulation.ActiveScenarios...)
+	old := reqConfig.Destination
+	reqConfig.Destination.AuthToken = ""
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&reqConfig); err != nil {
+			writeError(w, 400, err.Error())
 			return
 		}
-	} else {
-		reqConfig = s.activeConfig
 	}
-
-	// Apply defaults if empty fields
-	if reqConfig.Simulation.TargetEPS <= 0 {
-		reqConfig.Simulation.TargetEPS = s.activeConfig.Simulation.TargetEPS
+	// Only the server operator chooses file paths and the persistence policy.
+	reqConfig.Ledger = s.activeConfig.Ledger
+	reqConfig.Server = s.activeConfig.Server
+	d := &reqConfig.Destination
+	if d.AuthToken == "" && old.Host == d.Host && old.Port == d.Port && old.Transport == d.Transport && old.Path == d.Path && old.TLSVerify == d.TLSVerify {
+		d.AuthToken = old.AuthToken
 	}
-	if reqConfig.Destination.Transport == "" {
-		reqConfig.Destination = s.activeConfig.Destination
+	if reqConfig.Simulation.ActiveScenarios == nil {
+		reqConfig.Simulation.ActiveScenarios = []string{}
 	}
-	if reqConfig.Simulation.NormalRatio == 0 && reqConfig.Simulation.SuspiciousRatio == 0 {
-		reqConfig.Simulation.NormalRatio = s.activeConfig.Simulation.NormalRatio
-		reqConfig.Simulation.SuspiciousRatio = s.activeConfig.Simulation.SuspiciousRatio
-	}
-	if reqConfig.Fleet.TotalEndpoints <= 0 {
-		reqConfig.Fleet = s.activeConfig.Fleet
-	}
-
-	if err := reqConfig.Validate(); err != nil {
-		writeError(w, http.StatusBadRequest, "configuration validation error: "+err.Error())
+	run, err := pipeline.New(reqConfig)
+	if err != nil {
+		writeError(w, 400, err.Error())
 		return
 	}
-
-	runID := fmt.Sprintf("RUN-%s-%04d", time.Now().Format("20060102-150405"), time.Now().UnixNano()%10000)
+	runID := run.ID
 	s.currentRunID = runID
-	s.activeConfig = reqConfig
+	s.current = run
+	s.activeConfig = run.Config
+	s.fleetMgr = run.Fleet
+	s.accounting = run.Accounting
+	s.runStart = time.Now()
+	s.runEnd = time.Time{}
+	s.runErr = ""
 	s.state = StateRunning
-	s.accounting = ledger.NewAccountingEngine()
-
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancelSim = cancel
 	s.simDone = make(chan struct{})
-
-	// Spawn simulation lifecycle goroutine
-	go s.runSimulationWorker(ctx, runID, reqConfig, s.simDone)
+	go s.runSimulationWorker(ctx, run, s.simDone)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"message":    "simulation started",
@@ -478,89 +525,22 @@ func (s *Server) handleRunStart(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// runSimulationWorker simulates the execution lifecycle or coordinates the generation engine.
-func (s *Server) runSimulationWorker(ctx context.Context, runID string, cfg config.Config, done chan struct{}) {
-	defer close(done)
-
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-
-	var durationTimer <-chan time.Time
-	if cfg.Simulation.DurationSeconds > 0 {
-		timer := time.NewTimer(time.Duration(cfg.Simulation.DurationSeconds) * time.Second)
-		defer timer.Stop()
-		durationTimer = timer.C
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			s.finishRun(runID, cfg)
-			return
-		case <-durationTimer:
-			s.finishRun(runID, cfg)
-			return
-		case <-ticker.C:
-			// Increment simulated event progress
-			step := uint64(cfg.Simulation.TargetEPS / 5)
-			if step == 0 {
-				step = 1
-			}
-			norm := uint64(float64(step) * cfg.Simulation.NormalRatio)
-			susp := step - norm
-
-			scenarios := cfg.Simulation.ActiveScenarios
-			if len(scenarios) == 0 {
-				norm = step
-				susp = 0
-			}
-
-			if norm > 0 {
-				s.accounting.RecordGenerated("windows", "", 1, ledger.ClassNormal, norm)
-			}
-			if susp > 0 {
-				scenarioID := scenarios[step%uint64(len(scenarios))]
-				s.accounting.RecordGenerated("windows", scenarioID, 1, ledger.ClassSuspicious, susp)
-			}
-			s.accounting.RecordEnqueued("windows", step)
-			s.accounting.RecordSubmitted("windows", step)
-			s.accounting.RecordAcknowledged("windows", step)
-		}
-	}
-}
-
-// finishRun updates state and writes out post-run reports to the reports directory.
-func (s *Server) finishRun(runID string, cfg config.Config) {
+func (s *Server) runSimulationWorker(ctx context.Context, run *pipeline.Run, done chan struct{}) {
+	data, err := run.Execute(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
+	defer close(done)
+	s.cancelSim()
+	s.cancelSim = nil
+	s.runStart, s.runEnd = data.StartTime, data.EndTime
+	if err != nil {
+		s.runErr = err.Error()
+		s.state = StateFailed
+		return
+	}
 	s.state = StateCompleted
-
-	duration := time.Since(s.startTime)
-	durSec := duration.Seconds()
-	var actualEPS float64
-	snap := s.accounting.Snapshot()
-	if durSec > 0 {
-		actualEPS = float64(snap.TotalAcknowledged) / durSec
-	}
-
-	reportData := report.RunReportData{
-		RunID:            runID,
-		SimulatorVersion: "1.0.0",
-		StartTime:        s.startTime,
-		EndTime:          time.Now(),
-		Duration:         duration,
-		TargetEPS:        cfg.Simulation.TargetEPS,
-		ActualEPS:        actualEPS,
-		TotalEndpoints:   len(s.fleetMgr.Endpoints()),
-		ConfigSnapshot:   cfg,
-		Accounting:       snap,
-	}
-
-	_ = report.WriteReportFiles(s.cfg.ReportsDir, reportData)
 }
 
-// POST /api/run/stop
 func (s *Server) handleRunStop(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -584,21 +564,18 @@ func (s *Server) handleRunStop(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 
-	// Wait up to 3 seconds for clean drain
 	select {
 	case <-done:
+		s.mu.RLock()
+		state, msg := s.state, s.runErr
+		if s.currentRunID != runID {
+			state, msg = StateCompleted, ""
+		}
+		s.mu.RUnlock()
+		writeJSON(w, 200, map[string]any{"run_id": runID, "state": state, "error": msg})
 	case <-time.After(3 * time.Second):
+		writeJSON(w, 202, map[string]any{"run_id": runID, "state": StateStopping})
 	}
-
-	s.mu.Lock()
-	s.state = StateCompleted
-	s.mu.Unlock()
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"message": "simulation stopped cleanly",
-		"run_id":  runID,
-		"state":   string(StateCompleted),
-	})
 }
 
 // PreflightRequest defines parameters for connectivity testing.
@@ -635,16 +612,14 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var dialErr error
 
-	if req.Type == "file" {
+	if req.Type == "mock" { /* ephemeral local receiver opens on start */
+	} else if req.Type == "file" {
 		// File spooling readiness check
-		spoolDir := req.Address
-		if spoolDir == "" {
-			spoolDir = "./output/spool"
-		}
+		spoolDir := filepath.Join(s.cfg.ReportsDir, "spool")
 		if err := os.MkdirAll(spoolDir, 0755); err != nil {
 			dialErr = fmt.Errorf("file spool output directory inaccessible: %w", err)
 		}
-	} else if req.Type == "splunk_hec" || req.Type == "hec" || strings.HasPrefix(req.Address, "http://") || strings.HasPrefix(req.Address, "https://") {
+	} else if req.Type == "http" || req.Type == "fluentbit" || req.Type == "splunk_hec" || req.Type == "hec" || strings.HasPrefix(req.Address, "http://") || strings.HasPrefix(req.Address, "https://") {
 		url := req.Address
 		if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 			if req.TLS {
@@ -832,7 +807,7 @@ func (s *Server) handleReports(w http.ResponseWriter, r *http.Request) {
 
 	var reportsList []ReportMeta
 	for _, f := range files {
-		if f.IsDir() {
+		if f.IsDir() || !isReport(f.Name()) {
 			continue
 		}
 		info, err := f.Info()
@@ -858,7 +833,7 @@ func (s *Server) handleReportDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := r.URL.Query().Get("name")
-	if name == "" || strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
+	if !isReport(name) || name == "" || strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
 		writeError(w, http.StatusBadRequest, "invalid or empty report name")
 		return
 	}
@@ -887,4 +862,12 @@ func (s *Server) handleReportDownload(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+func isReport(name string) bool {
+	switch filepath.Ext(name) {
+	case ".json", ".html", ".csv":
+		return true
+	}
+	return false
 }

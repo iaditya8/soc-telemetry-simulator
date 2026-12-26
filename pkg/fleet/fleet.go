@@ -152,6 +152,7 @@ func (fm *FleetManager) GenerateFleet(cfg config.FleetConfig) error {
 }
 
 func (fm *FleetManager) addEndpoint(ep *Endpoint) {
+	ep.Ordinal = uint32(len(fm.endpoints) + 1)
 	fm.endpoints = append(fm.endpoints, ep)
 	fm.endpointsByID[ep.ID] = ep
 	fm.endpointsByRole[ep.Role] = append(fm.endpointsByRole[ep.Role], ep)
@@ -183,16 +184,16 @@ func (fm *FleetManager) buildWorkstation(idx int, ip net.IP) *Endpoint {
 	initialLogonID := uint64(0x100000 + idx*16)
 
 	return &Endpoint{
-		ID:             fmt.Sprintf("EP-WIN-WKS-%04d", idx),
-		Hostname:       fmt.Sprintf("WKS-%s-%03d.corp.local", deptCode, idx),
-		Domain:         "CORP.LOCAL",
-		IP:             ip,
-		IPStr:          ip.String(),
-		MAC:            fm.generateMAC(0x00, 0x50, 0x56), // VMware OUI
-		Role:           RoleWorkstation,
-		OSFamily:       "Windows",
-		OSVersion:      "Windows 11 Enterprise 23H2 (Build 22631.3007)",
-		Department:     dept,
+		ID:         fmt.Sprintf("EP-WIN-WKS-%04d", idx),
+		Hostname:   fmt.Sprintf("WKS-%s-%03d.corp.local", deptCode, idx),
+		Domain:     "CORP.LOCAL",
+		IP:         ip,
+		IPStr:      ip.String(),
+		MAC:        fm.generateMAC(0x00, 0x50, 0x56), // VMware OUI
+		Role:       RoleWorkstation,
+		OSFamily:   "Windows",
+		OSVersion:  "Windows 11 Enterprise 23H2 (Build 22631.3007)",
+		Department: dept,
 		ActiveUsers: []ActiveUser{
 			{
 				Username:  userName,
@@ -211,16 +212,16 @@ func (fm *FleetManager) buildWorkstation(idx int, ip net.IP) *Endpoint {
 
 func (fm *FleetManager) buildLinuxServer(idx int, ip net.IP) *Endpoint {
 	return &Endpoint{
-		ID:             fmt.Sprintf("EP-LNX-SRV-%04d", idx),
-		Hostname:       fmt.Sprintf("srv-prod-app%02d.corp.local", idx),
-		Domain:         "corp.local",
-		IP:             ip,
-		IPStr:          ip.String(),
-		MAC:            fm.generateMAC(0x52, 0x54, 0x00), // QEMU/KVM OUI
-		Role:           RoleLinuxServer,
-		OSFamily:       "Linux",
-		OSVersion:      "Ubuntu 22.04.4 LTS (Jammy Jellyfish)",
-		Department:     "IT Operations",
+		ID:         fmt.Sprintf("EP-LNX-SRV-%04d", idx),
+		Hostname:   fmt.Sprintf("srv-prod-app%02d.corp.local", idx),
+		Domain:     "corp.local",
+		IP:         ip,
+		IPStr:      ip.String(),
+		MAC:        fm.generateMAC(0x52, 0x54, 0x00), // QEMU/KVM OUI
+		Role:       RoleLinuxServer,
+		OSFamily:   "Linux",
+		OSVersion:  "Ubuntu 22.04.4 LTS (Jammy Jellyfish)",
+		Department: "IT Operations",
 		ActiveUsers: []ActiveUser{
 			{
 				Username:  "sysadmin",

@@ -34,6 +34,7 @@ const (
 
 // HECConfig defines parameters for Splunk HEC / HTTP Bulk REST forwarder.
 type HECConfig struct {
+	ManualFlush          bool // Batch boundaries and timer are owned by caller.
 	URL                  string
 	Token                string
 	EndpointType         HECEndpointType
@@ -158,8 +159,9 @@ func NewHECClient(cfg HECConfig) (*HECClient, error) {
 	}
 
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   cfg.Timeout,
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       cfg.Timeout,
 	}
 
 	var authHeader string
@@ -194,7 +196,9 @@ func NewHECClient(cfg HECConfig) (*HECClient, error) {
 		}
 	}
 
-	go c.flushLoop()
+	if !cfg.ManualFlush {
+		go c.flushLoop()
+	}
 	return c, nil
 }
 
@@ -227,7 +231,7 @@ func (c *HECClient) WriteRaw(data []byte) error {
 
 	var batchData []byte
 	var sendEvents int
-	if c.batchEvents >= c.cfg.BatchMaxEvents || c.batchBuf.Len() >= c.cfg.BatchMaxBytes {
+	if !c.cfg.ManualFlush && (c.batchEvents >= c.cfg.BatchMaxEvents || c.batchBuf.Len() >= c.cfg.BatchMaxBytes) {
 		batchData, sendEvents = c.prepareBatchLocked()
 	}
 	c.mu.Unlock()
@@ -367,9 +371,18 @@ func (c *HECClient) postBatch(body io.Reader, eventCount int, contentEncoding st
 		return fmt.Errorf("forwarder: HEC post failed: %w", err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	reply, readErr := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	if readErr != nil {
+		atomic.AddUint64(&c.stats.EventsFailed, uint64(eventCount))
+		return readErr
+	}
 
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < 300 {
+		var result struct{ Code int }
+		if c.cfg.EndpointType != HECEndpointCustom && json.Unmarshal(reply, &result) == nil && result.Code != 0 {
+			atomic.AddUint64(&c.stats.EventsRejected, uint64(eventCount))
+			return fmt.Errorf("HEC rejected batch with code %d", result.Code)
+		}
 		atomic.AddUint64(&c.stats.EventsAcknowledged, uint64(eventCount))
 		return nil
 	} else if resp.StatusCode >= 400 && resp.StatusCode < 500 {
@@ -419,4 +432,3 @@ func (c *HECClient) Close() error {
 	c.client.CloseIdleConnections()
 	return err
 }
-

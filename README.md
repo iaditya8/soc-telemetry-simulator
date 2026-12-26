@@ -1,30 +1,20 @@
 # SOC Telemetry Simulator
 
-[![Go Report Card](https://img.shields.io/badge/go%20report-A%2B-brightgreen.svg)](https://golang.org)
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/iaditya8/soc-telemetry-simulator)
-[![Tests](https://img.shields.io/badge/tests-100%25%20passing-brightgreen.svg)](docs/TESTING_AND_VERIFICATION.md)
-[![Throughput](https://img.shields.io/badge/verified%20throughput-100k%2B%20EPS-blue.svg)](docs/PERFORMANCE_BENCHMARKS.md)
-[![Memory Budget](https://img.shields.io/badge/peak%20heap-4.12%20MB%20(%3C500MB)-success.svg)](docs/PERFORMANCE_BENCHMARKS.md)
-[![Zero Containers](https://img.shields.io/badge/containers-zero%20docker%2Fk8s-informational.svg)](docs/ARCHITECTURE.md)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+Generate synthetic Windows, Linux, firewall, DNS and cloud logs from a virtual fleet. The CLI and embedded dashboard share the same Go pipeline for rate control, scenario selection, queueing, delivery and reporting.
 
-A high-volume, multi-source raw enterprise security telemetry generator and SIEM ingestion benchmarking platform written in Go. 
+## 1. Choose a test
 
-The **SOC Telemetry Simulator** synthesizes authentic-looking security telemetry across hundreds of virtual enterprise endpoints and forwards it to SIEM ingestion gateways (such as **Spectra** or Splunk) via high-performance Streaming TCP/TLS or Batched Splunk HEC HTTP/S. It features mathematical 7-state delivery accounting, stateful MITRE ATT&CK adversary emulation, and an embedded offline single-page web dashboard.
+| Goal | Command | Evidence |
+| --- | --- | --- |
+| Check local delivery | `go run ./cmd/soc-sim -mode run -transport mock -eps 1000 -duration 5` | A private loopback receiver counts events |
+| Use the dashboard locally | `go run ./cmd/soc-sim -mode server -transport mock` | Live counters, queue occupancy, failures and SQLite history |
+| Verify all six sources independently | `python tools/verify_clickhouse.py` | A disposable ClickHouse container counts rows by source. The external timer includes the SQL query |
+| Validate 100k indexed EPS | `go run ./cmd/soc-sim -mode benchmark -eps 110000 -duration 10` | HTTP ingestion and ordered SQLite readback |
+| Send to a collector | `go run ./cmd/soc-sim -mode run -config config.yaml` | Transport outcomes and a worksheet for downstream checks |
 
----
+The [independent ClickHouse run](docs/clickhouse-sample.json) measured **105,459 indexed EPS** with all six source counts matching. Only this optional test requires Docker.
 
-## 1. Key Architectural Capabilities
-
-- **100,000+ EPS Verified Throughput:** Sustained 99,944.8 EPS (99.94% precision) in end-to-end simulation runs on commodity developer hardware (12th Gen Intel Core i5), with in-memory generator benchmarks reaching **1.84M EPS**.
-- **Minimal Memory Footprint (<5 MB Heap):** Employs reusable `sync.Pool` byte buffer pools and contiguous ring buffers to maintain a flat memory curve (peak heap of **4.12 MB** during 100k EPS runs), operating well within the **500 MB RAM guardrail**.
-- **Zero GC Pause Pressure:** Hot paths are strictly designed for **0 heap allocations per operation**, preventing runtime garbage collection jitter.
-- **Wire Schema Fidelity (Tier 2):** Generates conformant raw security telemetry matching vendor wire syntax (Microsoft Event Schema 2.0 XML, Syslog RFC 3164/5424, PAN-OS 54-column CSV, ISC BIND9 DNS) without artificial JSON envelopes or wrappers.
-- **Mathematical 7-State Accounting:** Tracks every event across its lifecycle (*Generated, Enqueued, Submitted, Acknowledged, Rejected, Failed, Dropped, Retries, Unknown*) and enforces strict conservation laws after every run.
-- **Self-Contained Executable:** Compiles to a single binary with all HTML/JS/CSS assets embedded directly (`//go:embed ui/*`). Requires **Zero Docker, Zero Kubernetes, and Zero External VM hypervisors**.
-- **Strict Local Security:** Embedded web server and mock receivers enforce loopback-only binding (`127.0.0.1`), automatic credential redaction, and strict log injection defenses.
-
----
+The checked-in destination is `http://127.0.0.1:8888/http.events`. The benchmark always replaces the destination and token. Allow over 1 GB of temporary disk space. See [measured results and limitations](BENCHMARK_RESULTS.md).
 
 ## 2. System Architecture
 
@@ -36,7 +26,7 @@ flowchart TD
     end
 
     subgraph CoreEngine ["2. Generation & Scenario Pipeline"]
-        EP --> Sched["Bresenham Rate Scheduler<br/>(Sub-Millisecond Pacing)"]
+        EP --> Sched["Rate scheduler<br/>(10 ms ticks)"]
         Sched --> Orch["Scenario Orchestrator<br/>(Benign vs Threat Blending)"]
         Orch --> Normal["Benign Baseline Generator"]
         Orch --> Attack["MITRE ATT&CK Engine<br/>(T1110, T1046, T1071, T1059)"]
@@ -46,14 +36,15 @@ flowchart TD
     end
 
     subgraph ForwardingPipe ["3. Delivery & Forwarding Layer"]
-        Formatter --> RingQ["Lockless Ring Buffer Queue<br/>(FIFO, Backpressure Policy)"]
-        RingQ --> Fwd["Forwarding Engine<br/>(Worker Pool)"]
+        Formatter --> RingQ["Bounded ring buffer<br/>(FIFO, Backpressure Policy)"]
+        RingQ --> Fwd["Batch writer"]
         Fwd -->|Streaming TCP / TLS| DestTCP["Spectra SIEM / Syslog<br/>(Port 5140)"]
-        Fwd -->|Batched Gzip HTTP/S| DestHEC["Spectra HEC / Splunk<br/>(Port 8088)"]
+        Fwd -->|Batched HTTP/S| DestHEC["Spectra HEC / Splunk<br/>(Port 8088)"]
     end
 
     subgraph AccountingLayer ["4. Accounting & Web Management"]
-        Fwd --> Ledger["7-State Accounting Engine & Ring Ledger<br/>(Mathematical Invariants)"]
+        Fwd --> Ledger["Delivery accounting"]
+        Ledger --> SQLite[Redacted run history]
         Ledger --> Reports["Multi-Format Reports<br/>(HTML, JSON, CSV & Spectra Worksheet)"]
         Ledger --> Hub["Live Telemetry Hub<br/>(WebSocket & SSE Broadcaster)"]
         Hub --> UI["Embedded SPA Dashboard<br/>(http://127.0.0.1:8080)"]
@@ -100,7 +91,7 @@ Starts an in-memory test receiver listening for TCP on 5140 and Splunk HEC on 80
 #### Mode 4: 100k+ EPS Hardware Benchmark
 Runs an automated stress benchmark verifying throughput and memory guardrails:
 ```powershell
-.\bin\soc-sim.exe -mode benchmark -eps 100000 -duration 10
+.\bin\soc-sim.exe -mode benchmark -eps 110000 -duration 10
 ```
 
 ---
@@ -122,28 +113,13 @@ All supported telemetry formats are **Tier 2: Synthetic Schema-Conformant** (syn
 
 ## 5. Delivery Accounting & The Spectra Reconciliation Invariant
 
-> [!IMPORTANT]
-> **SIEM INGESTION RECONCILIATION RULE:**
-> A forwarding **Acknowledgement (ACK)** confirms only that the simulator delivered the raw payload to the ingestion gateway over TCP or HTTP. **An ACK does not prove the event was indexed, parsed, or triggered an alert in Spectra.**
->
-> Operators verify ingestion completeness using the post-run **Spectra Manual Reconciliation Worksheet** (`reconciliation.csv`), which maps simulator ground-truth metrics against target SIEM search queries.
+An HTTP acknowledgement records gateway acceptance. A successful TCP or TLS flush has no application receipt, so its outcome is `Unknown`. Check parsing, indexing and alerting separately. The HTML and CSV files include a worksheet for reconciling a run against an external SIEM.
 
----
+## 6. Audit a run
 
-## 6. Verified Hardware Benchmarks
+The latest `summary.json`, `breakdown.csv` and `report.html` go to `ledger.report_output_dir`. When `ledger.enable_sqlite` is enabled, the `runs` table in `ledger.database_path` retains previous summaries. The dashboard reads the latest 100 through `GET /api/history`.
 
-Empirical performance measured on a bare-metal developer host (12th Gen Intel Core i5-12500H, Windows 11, 16 GB RAM):
-
-| Performance Dimension | Benchmark Metric | Measured Result | Design Requirement |
-| :--- | :--- | :---: | :---: |
-| **Generator Hot-Path Throughput** | `BenchmarkMemoryGeneration100kEPS` | **1,845,358 EPS** | $\ge 100,000$ EPS (18x margin) |
-| **End-to-End Simulation EPS** | `-mode benchmark` (10s run) | **99,944.8 EPS** | $\ge 95,000$ EPS (99.94% precision) |
-| **Streaming TCP Forwarder** | `BenchmarkTCPForwarding100kEPS` | **8,460,236 EPS** | High-throughput pipeline |
-| **Splunk HEC Forwarder** | `BenchmarkHTTPForwarding100kEPS` | **4,446,420 EPS** | Batched Gzip pipeline |
-| **Critical Path Memory Allocs** | All formatters & generator | **0 allocs/op** | 0 GC pauses on hot paths |
-| **Peak Heap Memory Usage** | `-mode benchmark` & stress test | **4.12 MB** | $\le 500$ MB Ceiling (99% margin) |
-
----
+See [delivery invariants](docs/METRICS_AND_RECONCILIATION.md) and [benchmark evidence](BENCHMARK_RESULTS.md) for what each count establishes.
 
 ## 7. Complete Documentation Suite
 

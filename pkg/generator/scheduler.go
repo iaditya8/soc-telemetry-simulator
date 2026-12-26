@@ -22,15 +22,14 @@ type SchedulerConfig struct {
 
 // Scheduler coordinates high-frequency event generation ticks and distributes work quotas.
 type Scheduler struct {
-	cfg            SchedulerConfig
-	sensor         QueueSensor
-	fractionAcc    float64
+	cfg    SchedulerConfig
+	sensor QueueSensor
+
 	generatedCount uint64
-	lastTickTime   time.Time
-	running        uint32
-	paused         uint32
-	currentEPS     uint64
-	mu             sync.Mutex
+
+	running    uint32
+	paused     uint32
+	currentEPS uint64
 }
 
 // NewScheduler creates a rate scheduler tuned for 100k+ EPS workloads.
@@ -58,24 +57,17 @@ func (s *Scheduler) Start(ctx context.Context, workFn func(workerID int, quota i
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 
-	tokensPerTick := float64(s.cfg.TargetEPS) / 100.0
 	workers := s.cfg.WorkerCount
-
-	var runTimer <-chan time.Time
-	if s.cfg.DurationSeconds > 0 {
-		runTimer = time.After(time.Duration(s.cfg.DurationSeconds) * time.Second)
-	}
-
+	start := time.Now()
+	var ticks int64
+	limit := int64(s.cfg.DurationSeconds) * 100
 	var secondWindowCount uint64
 	secondTicker := time.NewTicker(1 * time.Second)
 	defer secondTicker.Stop()
 
-	for {
+	for limit == 0 || ticks < limit {
 		select {
 		case <-ctx.Done():
-			return
-
-		case <-runTimer:
 			return
 
 		case <-secondTicker.C:
@@ -86,17 +78,17 @@ func (s *Scheduler) Start(ctx context.Context, workFn func(workerID int, quota i
 			atomic.StoreUint64(&s.currentEPS, eps)
 
 		case <-ticker.C:
+			// Recover missed timer ticks, while bounding each burst and the final quota.
+			next := min(int64(time.Since(start)/tickInterval), ticks+10)
+			if limit > 0 {
+				next = min(next, limit)
+			}
+			rate := int64(s.cfg.TargetEPS)
+			quota := int(next*rate/100 - ticks*rate/100)
+			ticks = next
 			if atomic.LoadUint32(&s.paused) == 1 {
 				continue
 			}
-
-			// 1. Calculate base token quota with fractional accumulation
-			s.mu.Lock()
-			s.fractionAcc += tokensPerTick
-			quota := int(s.fractionAcc)
-			s.fractionAcc -= float64(quota)
-			s.mu.Unlock()
-
 			if quota <= 0 {
 				continue
 			}
@@ -167,4 +159,3 @@ func (s *Scheduler) TotalGenerated() uint64 {
 func (s *Scheduler) CurrentEPS() uint64 {
 	return atomic.LoadUint64(&s.currentEPS)
 }
-

@@ -1,5 +1,14 @@
 # Testing Taxonomy, Verification Suite & Evidence Matrix
 
+## Shared pipeline verification
+
+Run `go test -count=1 ./...` and `go vet ./...`. On a host with a compatible C toolchain, run `go test -race ./...`. The pipeline tests cover YAML restrictions, redacted history, HTTP acceptance and rejection, server errors, overflow, mixed TCP frames, isolated index readback and cancellation. The web integration test compares SSE samples and final reports against an independent HTTP receiver. See [benchmark evidence](../BENCHMARK_RESULTS.md) for the sustained load test.
+
+For an independent database check run `python tools/verify_clickhouse.py`. It fails if any of the six source counts differ, a scenario is missing or throughput through the final query is below 100,000 EPS. See [the isolated ClickHouse result](clickhouse-sample.json).
+
+## Earlier component checks
+
+
 ## 1. Testing Taxonomy & Scientific Classification
 
 In accordance with strict verification standards, the simulator's test suite explicitly categorizes tests into four levels of increasing scope:
@@ -62,7 +71,7 @@ go test -bench="." -benchmem ./...
 | **Splunk HEC Ingestion** | Mocked Receiver | `TestHECRawBatching`, `TestHECGzipCompression` | **PASS** (Raw and event endpoints, gzip compression, HTTP 200/400/500 tested) |
 | **Post-Run Reports & Export**| Subsystem | `TestGenerateHTML`, `TestGenerateJSON`, `TestGenerateCSV` | **PASS** (All reports written to disk; secrets redacted) |
 | **Memory Ceiling (<500 MB)** | Benchmark / Stress | `TestMemoryStress500MBCap` (1M events) | **PASS** (1.08 MB heap, 12.14 MB sys, 0 GC pauses) |
-| **100k+ EPS Benchmark** | Practical E2E | `soc-sim -mode benchmark -eps 100000` | **PASS** (99,944.8 EPS sustained, 4.12 MB peak heap) |
+| **100k+ EPS Benchmark** | Practical E2E | `soc-sim -mode benchmark -eps 110000 -duration 10` | **PASS** (109,909.9 indexed EPS, 9.36 MiB sampled peak heap) |
 | **Security Loopback Binding** | Unit | `TestSecurityLoopbackBinding` | **PASS** (Rejects external IP bindings; enforces 127.0.0.1) |
 
 ---

@@ -1,0 +1,34 @@
+{
+  "image": "clickhouse/clickhouse-server:26.8.36",
+  "run_id": "RUN-1798325542499262071",
+  "generated_by_source": {
+    "bind9": 110881,
+    "cloudtrail": 4314,
+    "entraid": 7160,
+    "linux": 308668,
+    "paloalto": 180292,
+    "windows": 488685
+  },
+  "indexed_by_source": {
+    "bind9": 110881,
+    "paloalto": 180292,
+    "entraid": 7160,
+    "cloudtrail": 4314,
+    "windows": 488685,
+    "linux": 308668
+  },
+  "generated_by_scenario": {
+    "T1046": 20619,
+    "T1059.001": 736,
+    "T1071.004": 10872,
+    "T1078.004": 4314,
+    "T1110.001": 10995,
+    "T1110.003": 7160
+  },
+  "acknowledged": 1100000,
+  "indexed": 1100000,
+  "simulator_seconds": 10.027696703,
+  "seconds_through_query": 10.430608400027268,
+  "indexed_eps": 105458.85319567019,
+  "passed": true
+}

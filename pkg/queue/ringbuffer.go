@@ -58,38 +58,43 @@ var (
 
 // RingBufferConfig configures bounded ring buffer and backpressure thresholds.
 type RingBufferConfig struct {
-	Capacity              int            // Max events in ring (default: 50,000)
-	OverflowPolicy        OverflowPolicy // Overflow behavior
-	WarningThreshold      float64        // Warning backpressure threshold ratio (default: 0.70)
-	CriticalThreshold     float64        // Critical backpressure threshold ratio (default: 0.95)
-	MaxMemoryBytes        uint64         // Hard RAM guardrail cap (default: 500 MB)
-	AdaptiveThrottleDelay time.Duration  // Delay injected in warning state (default: 50 microseconds)
+	OnEnqueue             func(*buffer.ByteBuffer) // Called before publishing an admitted record. Must not call back into the queue.
+	Capacity              int                      // Max events in ring (default: 50,000)
+	OverflowPolicy        OverflowPolicy           // Overflow behavior
+	WarningThreshold      float64                  // Warning backpressure threshold ratio (default: 0.70)
+	CriticalThreshold     float64                  // Critical backpressure threshold ratio (default: 0.95)
+	MaxMemoryBytes        uint64                   // Hard RAM guardrail cap (default: 500 MB)
+	AdaptiveThrottleDelay time.Duration            // Delay injected in warning state (default: 50 microseconds)
 }
 
 // QueueStats captures real-time queue depth and accounting metrics.
 type QueueStats struct {
-	Enqueued        uint64
-	Dequeued        uint64
-	Dropped         uint64
-	Throttled       uint64
-	Depth           int
-	Capacity        int
-	FillRatio       float64
-	State           BackpressureState
-	HeapAllocBytes  uint64
+	Enqueued       uint64
+	Dequeued       uint64
+	Dropped        uint64
+	Throttled      uint64
+	Depth          int
+	Capacity       int
+	FillRatio      float64
+	State          BackpressureState
+	HeapAllocBytes uint64
+	PeakHeapBytes  uint64
 }
 
 // RingBuffer implements a bounded, circular, thread-safe queue holding *buffer.ByteBuffer pointers.
 type RingBuffer struct {
-	cfg       RingBufferConfig
-	slots     []*buffer.ByteBuffer
-	head      int // next write index
-	tail      int // next read index
-	count     int // current items in queue
-	closed    bool
-	mu        sync.Mutex
-	notFull   *sync.Cond
-	notEmpty  *sync.Cond
+	cfg           RingBufferConfig
+	slots         []*buffer.ByteBuffer
+	head          int // next write index
+	tail          int // next read index
+	count         int // current items in queue
+	closed        bool
+	nextSample    time.Time
+	heapBytes     uint64
+	peakHeapBytes uint64
+	mu            sync.Mutex
+	notFull       *sync.Cond
+	notEmpty      *sync.Cond
 
 	// Statistics
 	enqueued  uint64
@@ -129,10 +134,15 @@ func NewRingBuffer(cfg RingBufferConfig) *RingBuffer {
 func (rb *RingBuffer) Push(buf *buffer.ByteBuffer) error {
 	rb.mu.Lock()
 
-	// Check memory guardrail
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	if m.Alloc > rb.cfg.MaxMemoryBytes {
+	// ReadMemStats stops all Go workers. Sample periodically, including during overload.
+	if now := time.Now(); !now.Before(rb.nextSample) {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		rb.heapBytes = m.Alloc
+		rb.peakHeapBytes = max(rb.peakHeapBytes, rb.heapBytes)
+		rb.nextSample = now.Add(100 * time.Millisecond)
+	}
+	if rb.heapBytes > rb.cfg.MaxMemoryBytes {
 		rb.mu.Unlock()
 		atomic.AddUint64(&rb.dropped, 1)
 		buf.Release()
@@ -148,7 +158,7 @@ func (rb *RingBuffer) Push(buf *buffer.ByteBuffer) error {
 	ratio := float64(rb.count) / float64(rb.cfg.Capacity)
 
 	// Adaptive backpressure throttle in warning zone (70% - 95%)
-	if ratio >= rb.cfg.WarningThreshold && ratio < rb.cfg.CriticalThreshold {
+	if rb.cfg.OverflowPolicy == OverflowPolicyBlock && ratio >= rb.cfg.WarningThreshold && ratio < rb.cfg.CriticalThreshold {
 		atomic.AddUint64(&rb.throttled, 1)
 		delay := rb.cfg.AdaptiveThrottleDelay
 		rb.mu.Unlock()
@@ -192,6 +202,9 @@ func (rb *RingBuffer) Push(buf *buffer.ByteBuffer) error {
 	}
 
 	// Enqueue new buffer
+	if rb.cfg.OnEnqueue != nil {
+		rb.cfg.OnEnqueue(buf)
+	}
 	rb.slots[rb.head] = buf
 	rb.head = (rb.head + 1) % rb.cfg.Capacity
 	rb.count++
@@ -264,6 +277,7 @@ func (rb *RingBuffer) Close() error {
 func (rb *RingBuffer) Stats() QueueStats {
 	rb.mu.Lock()
 	depth := rb.count
+	peak := rb.peakHeapBytes
 	cap := rb.cfg.Capacity
 	rb.mu.Unlock()
 
@@ -290,6 +304,7 @@ func (rb *RingBuffer) Stats() QueueStats {
 		FillRatio:      ratio,
 		State:          state,
 		HeapAllocBytes: m.Alloc,
+		PeakHeapBytes:  max(peak, m.Alloc),
 	}
 }
 
