@@ -568,6 +568,10 @@ document.addEventListener("DOMContentLoaded", () => {
       const data = await res.json();
 
       // 1. Fleet collision check
+      if (!res.ok) {
+        invalidatePreflight();
+        throw new Error(data.error || "Replay preflight failed");
+      }
       if (data.checks && data.checks.fleet_collision_free) {
         diagFleetStatus.className = "diag-status status-passed";
         diagFleetStatus.innerText = "✓ Passed (0 Collisions)";

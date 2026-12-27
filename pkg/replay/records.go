@@ -215,7 +215,7 @@ func readRecords(ctx context.Context, reader io.Reader, kind string, year int, f
 			}
 			line = bytes.TrimSpace(line)
 			if len(line) > 0 {
-				if line[0] == '[' || bytes.Equal(line, []byte("{")) || (!json.Valid(line) && line[0] == '{' && line[len(line)-1] == ',') {
+				if line[0] == '[' || bytes.Equal(line, []byte("{")) || (!json.Valid(line) && line[0] == '{' && bytes.ContainsAny(line[len(line)-1:], ",[{")) {
 					dec := json.NewDecoder(io.MultiReader(bytes.NewReader(line), r))
 					arr := line[0] == '['
 					if arr {

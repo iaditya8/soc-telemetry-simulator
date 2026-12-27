@@ -657,7 +657,12 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// Scanning large local captures can take longer than the HTTP write
+		// timeout. Restore a bounded write deadline once the preview is ready.
+		controller := http.NewResponseController(w)
+		_ = controller.SetWriteDeadline(time.Time{})
 		stream, err := replay.Prepare(r.Context(), cfg)
+		_ = controller.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return

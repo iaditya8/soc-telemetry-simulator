@@ -168,7 +168,7 @@ func evaluate(ctx context.Context, c config.Config, files []File, r *Result) err
 			if len(c.AttackData.Files) > 0 && !contains(c.AttackData.Files, path) || f.Issue != "" || !sourceFits(row.Rule, f) {
 				continue
 			}
-			if c.AttackData.Mode == "single" && !contains(f.Techniques, c.AttackData.Techniques[0]) {
+			if c.AttackData.Mode == "single" && (len(c.AttackData.Techniques) != 1 || !contains(f.Techniques, c.AttackData.Techniques[0])) {
 				continue
 			}
 			if tried >= 8 {
