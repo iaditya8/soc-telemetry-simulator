@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/ledger"
@@ -17,6 +18,8 @@ type evidence struct {
 	hashes  map[[32]byte]string
 	limited bool
 }
+
+const maxEvidenceDigests = 250000
 
 // HEC may re-encode a JSON object while preserving its content.
 func digest(raw []byte) [32]byte {
@@ -38,25 +41,127 @@ func (e *evidence) track(path string, raw []byte) {
 	if e.hashes == nil {
 		e.hashes = map[[32]byte]string{}
 	}
-	if len(e.hashes) >= 250000 {
+	h := digest(raw)
+	prev, known := e.hashes[h]
+	if !known && len(e.hashes) >= maxEvidenceDigests {
 		e.limited = true
 		return
 	}
-	h := digest(raw)
-	if prev, known := e.hashes[h]; known && prev != path {
+	if known && prev != path {
 		path = ""
 	}
 	e.hashes[h] = path
 }
 
 type stored struct {
-	ID, Raw string
-	EventID string `json:"event_id"`
+	ID, Raw     string
+	EventID     string `json:"event_id"`
+	Enrichments struct {
+		Matches json.RawMessage `json:"matched_rules"`
+	} `json:"enrichments"`
 }
 type alert struct {
-	ID     string
-	RuleID string `json:"rule_id"`
-	Raw    stored `json:"raw_event"`
+	ID        string
+	RuleID    string `json:"rule_id"`
+	RuleRef   string `json:"rule_ref"`
+	FirstSeen string `json:"first_seen_at"`
+	Raw       stored `json:"raw_event"`
+}
+
+// A grouped alert may retain an earlier sample with the same payload.
+// Never let a digest override an explicit event identity or an older sample.
+func (a alert) sampleFile(start time.Time, byID map[string]string, byDigest map[[32]byte]string) string {
+	if a.Raw.EventID != "" {
+		return byID[a.Raw.EventID]
+	}
+	if a.Raw.ID != "" {
+		return byID[a.Raw.ID]
+	}
+	if a.Raw.Raw == "" {
+		return ""
+	}
+	if a.FirstSeen != "" {
+		first, err := time.Parse(time.RFC3339Nano, a.FirstSeen)
+		if err != nil || first.Before(start) {
+			return ""
+		}
+	}
+	return byDigest[digest([]byte(a.Raw.Raw))]
+}
+
+type alertLink struct {
+	AlertID string `json:"alert_id"`
+	RuleID  string `json:"rule_id"`
+}
+
+// Spectra keeps the first sample on grouped alerts. Subsequent events carry
+// their own links to the same alert in enrichments.matched_rules.
+func matchedRules(raw json.RawMessage) []alertLink {
+	if len(raw) == 0 {
+		return nil
+	}
+	if raw[0] == '"' {
+		var value string
+		if json.Unmarshal(raw, &value) != nil {
+			return nil
+		}
+		if strings.HasPrefix(value, "[map[") {
+			return mapLinks(value)
+		}
+		raw = []byte(value)
+	}
+	var links []alertLink
+	if json.Unmarshal(raw, &links) != nil {
+		return nil
+	}
+	return links
+}
+
+// The ClickHouse adapter can stringify a Go slice of maps. Only accept
+// unambiguous pairs within one entry, never IDs from different rules.
+func mapLinks(value string) []alertLink {
+	if !strings.HasSuffix(value, "]]") {
+		return nil
+	}
+	// Skip nested values such as matched_fields, which can contain their
+	// own rule_id keys or lists of maps.
+	var outer strings.Builder
+	depth := 0
+	for _, ch := range value {
+		if ch == '[' {
+			depth++
+			if depth == 3 {
+				outer.WriteString("[]")
+			}
+		}
+		if depth <= 2 {
+			outer.WriteRune(ch)
+		}
+		if ch == ']' {
+			depth--
+			if depth < 0 {
+				return nil
+			}
+		}
+	}
+	if depth != 0 {
+		return nil
+	}
+	entries := strings.TrimSuffix(strings.TrimPrefix(outer.String(), "[map["), "]]")
+	var links []alertLink
+	for entry := range strings.SplitSeq(entries, "] map[") {
+		fields, ok := strings.CutPrefix(entry, "alert_id:")
+		if !ok || strings.Contains(fields, " alert_id:") || strings.Count(fields, " rule_id:") != 1 {
+			continue
+		}
+		alertID, _, _ := strings.Cut(fields, " ")
+		_, tail, _ := strings.Cut(fields, " rule_id:")
+		ruleID, _, _ := strings.Cut(tail, " ")
+		if alertID != "" && ruleID != "" {
+			links = append(links, alertLink{alertID, ruleID})
+		}
+	}
+	return links
 }
 
 func (s *Stream) Finish(ctx context.Context, a ledger.AccountingSnapshot, start, end time.Time) error {
@@ -105,12 +210,27 @@ func (s *Stream) check(ctx context.Context, start, end time.Time) (bool, error) 
 	window := url.Values{"start_time": {start.UTC().Format(time.RFC3339Nano)}, "end_time": {end.UTC().Format(time.RFC3339Nano)}}
 	indexed := map[string]bool{}
 	byID := map[string]string{}
-	lookup := func(raw string) string { return s.evidence.hashes[digest([]byte(raw))] }
+	byDigest := map[[32]byte]string{}
+	type linkedCapture struct {
+		alertLink
+		file string
+	}
+	linked := map[linkedCapture]bool{}
 	s.Result.WindowEvents = 0
 	err := pages(ctx, s.cfg.Spectra, "events", window, func(ev stored) error {
 		s.Result.WindowEvents++
-		if file := lookup(ev.Raw); file != "" {
+		h := digest([]byte(ev.Raw))
+		if file := s.evidence.hashes[h]; file != "" && ev.Raw != "" {
 			indexed[file] = true
+			if !s.cfg.Validation.VerifyAlerts {
+				return nil
+			}
+			byDigest[h] = file
+			for _, link := range matchedRules(ev.Enrichments.Matches) {
+				if link.AlertID != "" && link.RuleID != "" {
+					linked[linkedCapture{link, file}] = true
+				}
+			}
 			for _, id := range []string{ev.ID, ev.EventID} {
 				if id != "" {
 					byID[id] = file
@@ -131,16 +251,20 @@ func (s *Stream) check(ctx context.Context, start, end time.Time) (bool, error) 
 			if s.cfg.AttackData.Mode == "baseline" {
 				s.Result.BaselineAlerts++
 			}
-			file := lookup(a.Raw.Raw)
-			if file == "" {
-				file = byID[a.Raw.EventID]
+			ruleID := a.RuleID
+			if ruleID == "" {
+				ruleID = a.RuleRef
 			}
-			if file == "" {
-				file = byID[a.Raw.ID]
+			if a.ID == "" || ruleID == "" {
+				return nil
 			}
+			file := a.sampleFile(start, byID, byDigest)
 			for i := range s.Result.Rules {
 				r := &s.Result.Rules[i]
-				if a.ID != "" && indexed[file] && r.Rule.ID == a.RuleID && r.File == file && r.Replay != "skipped" && r.Rule.Status == "ready" {
+				if r.Rule.ID != ruleID || !indexed[r.File] || r.Replay == "skipped" || r.Rule.Status != "ready" {
+					continue
+				}
+				if r.File == file || linked[linkedCapture{alertLink{a.ID, ruleID}, r.File}] {
 					r.Alert = "verified"
 					r.AlertID = a.ID
 				}
