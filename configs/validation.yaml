@@ -1,0 +1,21 @@
+simulation:
+  target_eps: 1000
+  duration_seconds: 60
+  normal_ratio: 0.95
+  suspicious_ratio: 0.05
+destination:
+  transport: mock
+ledger:
+  report_output_dir: reports/single
+  database_path: scratch/history.db
+replay:
+  spectra_windows_json: true
+  mode: detection
+  timestamp_mode: preserve_deltas
+attack_data:
+  enabled: true
+  mode: single
+  repo_path: ../attack_data
+  techniques: [T1070.001]
+sigma:
+  mapping_overrides: configs/rule_overrides.yaml

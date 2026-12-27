@@ -1,0 +1,4 @@
+# Reviewed candidate files. An override does not assert detection.
+"7a9f3c10-4b2e-4f1a-9d8c-000000001102": datasets/attack_techniques/T1070.001/windows_event_log_cleared/windows-security.log
+"7a9f3c10-4b2e-4f1a-9d8c-000000004769": datasets/attack_techniques/T1558.003/unusual_number_of_kerberos_service_tickets_requested/windows-xml.log
+"9a2b7c4d-8e1f-4903-a2b1-0987654321fe": datasets/attack_techniques/T1059.001/atomic_red_team/captcha_windows-sysmon.log

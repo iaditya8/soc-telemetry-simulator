@@ -1,0 +1,29 @@
+simulation:
+  target_eps: 1000
+  duration_seconds: 60
+  normal_ratio: 0.95
+  suspicious_ratio: 0.05
+server:
+  bind_address: 127.0.0.1
+  port: 18081
+destination:
+  transport: mock
+ledger:
+  report_output_dir: reports/selected
+  database_path: scratch/history.db
+replay:
+  spectra_windows_json: true
+  mode: detection
+  timestamp_mode: fit_duration
+attack_data:
+  enabled: true
+  mode: selected
+  repo_path: ../attack_data
+  inject_at_offset: 5s
+  delay_between_techniques: 5s
+  files:
+    - datasets/attack_techniques/T1059.001/atomic_red_team/captcha_windows-sysmon.log
+    - datasets/attack_techniques/T1558.003/unusual_number_of_kerberos_service_tickets_requested/windows-xml.log
+    - datasets/attack_techniques/T1070.001/windows_event_log_cleared/windows-security.log
+sigma:
+  mapping_overrides: configs/rule_overrides.yaml

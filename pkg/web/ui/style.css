@@ -16,6 +16,16 @@
   --purple: #a855f7;
 }
 
+.replay-scroll { max-height: 360px; overflow: auto; margin-block: 14px; border: 1px solid var(--border-color); border-radius: 8px; }
+#rp-library label { display: block; padding: 10px; font-size: 13px; overflow-wrap: anywhere; cursor: pointer; }
+#rp-library label:nth-child(even), #rp-results tr:nth-child(even) { background: var(--bg-card-sub); }
+#rp-library label:has(input:checked) { color: var(--cyan); }
+#rp-library label:has(input:disabled) { color: var(--text-muted); cursor: default; }
+.replay-scroll table { width: 100%; font-size: 13px; text-align: left; }
+.replay-scroll :is(th, td) { padding: 10px; }
+.replay-scroll th { position: sticky; top: 0; background: var(--bg-dark); }
+#rp-search { background: var(--bg-dark); color: var(--text-primary); padding: 10px; border: 1px solid var(--border-color); }
+
 * {
   box-sizing: border-box;
   margin: 0;

@@ -35,6 +35,11 @@ reports/
 reports/output/
 tmp/
 scratch/
+data/
+*.local.yaml
+*.db-journal
+normal_logs/
+attack_data/
 
 # OS specific files
 .DS_Store

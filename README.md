@@ -1,6 +1,8 @@
 # SOC Telemetry Simulator
 
-Generate synthetic Windows, Linux, firewall, DNS and cloud logs from a virtual fleet. The CLI and embedded dashboard share the same Go pipeline for rate control, scenario selection, queueing, delivery and reporting.
+Generate synthetic Windows, Linux, firewall, DNS and cloud logs from a virtual fleet, or mix recorded Splunk attack data with synthetic and imported baseline logs. The CLI and embedded dashboard share the same Go pipeline for rate control, scenario selection, queueing, delivery and reporting.
+
+See the [recorded replay guide](docs/REPLAY.md) for offline setup, the three-scenario showcase, rule discovery, coverage reports and isolated Spectra validation. Replay is disabled by default.
 
 ## 1. Choose a test
 
@@ -68,7 +70,7 @@ go test -v ./...
 go build -ldflags="-s -w" -o bin/soc-sim.exe ./cmd/soc-sim
 ```
 
-### 3.2 Running the Four Execution Modes
+### 3.2 Running the simulator
 
 #### Mode 1: Embedded Web Dashboard & REST API
 Launches the embedded management dashboard at `http://127.0.0.1:8080`:

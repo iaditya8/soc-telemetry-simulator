@@ -209,6 +209,10 @@ func (c *HECClient) WriteEvent(buf *buffer.ByteBuffer) error {
 
 // WriteRaw appends raw telemetry bytes to the active batch buffer, flushing if thresholds are exceeded.
 func (c *HECClient) WriteRaw(data []byte) error {
+	return c.WriteRecord(data, buffer.Metadata{})
+}
+
+func (c *HECClient) WriteRecord(data []byte, m buffer.Metadata) error {
 	if atomic.LoadUint32(&c.closed) == 1 {
 		return io.ErrClosedPipe
 	}
@@ -218,7 +222,7 @@ func (c *HECClient) WriteRaw(data []byte) error {
 
 	if c.cfg.EndpointType == HECEndpointEvent || c.cfg.EndpointType == HECEndpointCustom {
 		// Wrap event in JSON envelope (HEC / Fluent Bit format)
-		c.appendJSONEnvelopeLocked(data)
+		c.appendJSONEnvelopeLocked(data, m)
 	} else {
 		// Raw endpoint: append data and trailing newline delimiter
 		c.batchBuf.Write(data)
@@ -243,7 +247,7 @@ func (c *HECClient) WriteRaw(data []byte) error {
 	return nil
 }
 
-func (c *HECClient) appendJSONEnvelopeLocked(data []byte) {
+func (c *HECClient) appendJSONEnvelopeLocked(data []byte, m buffer.Metadata) {
 	// Construct Splunk HEC / HTTP event object
 	type hecEventEnvelope struct {
 		Event      json.RawMessage `json:"event"`
@@ -276,6 +280,18 @@ func (c *HECClient) appendJSONEnvelopeLocked(data []byte) {
 		Index:      c.cfg.Index,
 	}
 
+	if !m.Time.IsZero() {
+		env.Time = float64(m.Time.UnixNano()) / 1e9
+	}
+	if m.Source != "" {
+		env.Source = m.Source
+	}
+	if m.Sourcetype != "" {
+		env.Sourcetype = m.Sourcetype
+	}
+	if m.Host != "" {
+		env.Host = m.Host
+	}
 	payload, err := json.Marshal(env)
 	if err == nil {
 		c.batchBuf.Write(payload)
@@ -378,10 +394,16 @@ func (c *HECClient) postBatch(body io.Reader, eventCount int, contentEncoding st
 	}
 
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < 300 {
-		var result struct{ Code int }
-		if c.cfg.EndpointType != HECEndpointCustom && json.Unmarshal(reply, &result) == nil && result.Code != 0 {
-			atomic.AddUint64(&c.stats.EventsRejected, uint64(eventCount))
-			return fmt.Errorf("HEC rejected batch with code %d", result.Code)
+		if c.cfg.EndpointType != HECEndpointCustom && len(bytes.TrimSpace(reply)) > 0 {
+			var result struct{ Code *int }
+			if json.Unmarshal(reply, &result) != nil || result.Code == nil {
+				atomic.AddUint64(&c.stats.EventsFailed, uint64(eventCount))
+				return errors.New("HEC did not return an acknowledgement code")
+			}
+			if *result.Code != 0 {
+				atomic.AddUint64(&c.stats.EventsRejected, uint64(eventCount))
+				return fmt.Errorf("HEC rejected batch with code %d", *result.Code)
+			}
 		}
 		atomic.AddUint64(&c.stats.EventsAcknowledged, uint64(eventCount))
 		return nil

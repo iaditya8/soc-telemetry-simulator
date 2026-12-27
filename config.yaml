@@ -1,4 +1,37 @@
 # SOC Telemetry Simulator Configuration
+# For isolated recorded runs use configs/showcase.yaml or configs/mixed-load.yaml.
+attack_data:
+  enabled: false
+  repo_path: "../attack_data"
+  catalog: "scratch/replay.db"
+  mode: selected
+  techniques: []
+  inject_at_offset: 0s
+  delay_between_techniques: 0s
+
+replay:
+  mode: detection
+  timestamp_mode: preserve_deltas
+  spectra_windows_json: false
+
+normal_traffic:
+  mode: synthetic
+
+sigma:
+  discovery: hybrid
+  rules_path: "../Dissertation project/rules"
+  expected_rule_count: 50
+
+spectra:
+  api_url: ""
+  token_env: SPECTRA_API_TOKEN
+
+validation:
+  enabled: false
+  verify_indexing: true
+  verify_alerts: true
+  verification_timeout: 120s
+
 simulation:
   target_eps: 1000
   duration_seconds: 60

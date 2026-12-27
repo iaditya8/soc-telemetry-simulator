@@ -19,6 +19,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // Auto-load tab data
       if (tab.dataset.tab === "tab-fleet") loadFleet();
       if (tab.dataset.tab === "tab-catalog") loadCatalog();
+      if (tab.dataset.tab === "tab-replay") loadReplay();
       if (tab.dataset.tab === "tab-reports") loadReports();
     });
   });
@@ -129,7 +130,15 @@ document.addEventListener("DOMContentLoaded", () => {
     if (pkt.total_dropped !== undefined) valDropped.innerText = pkt.total_dropped.toLocaleString();
 
     if (pkt.total_normal !== undefined && pkt.total_suspicious !== undefined) {
-      valSplitSub.innerText = `${pkt.total_normal.toLocaleString()} Normal / ${pkt.total_suspicious.toLocaleString()} Threat`;
+      valSplitSub.innerText = `${pkt.total_normal.toLocaleString()} baseline / ${pkt.total_suspicious.toLocaleString()} scenario`;
+      const origins = {recorded: 0, imported: 0, synthetic: 0};
+      for (const [name, counts] of Object.entries(pkt.by_source || {})) {
+        const origin = name.startsWith("recorded:") ? "recorded" : name.startsWith("imported:") ? "imported" : "synthetic";
+        origins[origin] += counts.generated;
+      }
+      document.getElementById("rp-live").textContent = Object.entries(origins).map(([label, count]) =>
+        `${count.toLocaleString()} ${label} (${Math.round(count / Math.max(0.01, pkt.elapsed_seconds || 0)).toLocaleString()} avg EPS)`
+      ).join(" · ");
     }
 
     valAckRate.textContent = pkt.total_unknown ? "No HTTP acknowledgement" : "No HTTP responses yet";
@@ -253,7 +262,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const host = document.getElementById("cfg-host").value;
     const port = parseInt(document.getElementById("cfg-port").value, 10);
     const token = document.getElementById("cfg-token").value;
-    const normRatio = parseInt(document.getElementById("cfg-ratio-slider").value, 10) / 100.0;
+    const normRatio = Number(document.getElementById("cfg-ratio-slider").value) / 100;
 
     const activeScenarios = Object.keys(scenarios).filter(id => document.getElementById(id).checked).map(id => scenarios[id]);
 
@@ -262,6 +271,7 @@ document.addEventListener("DOMContentLoaded", () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          ...replaySettings(),
           simulation: {
             target_eps: eps,
             duration_seconds: duration,
@@ -500,9 +510,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const ratioNormal = document.getElementById("cfg-ratio-normal");
   const ratioThreat = document.getElementById("cfg-ratio-threat");
   ratioSlider.addEventListener("input", (e) => {
-    const val = parseInt(e.target.value, 10);
+    const val = Number(e.target.value);
     ratioNormal.innerText = `${val}%`;
-    ratioThreat.innerText = `${100 - val}%`;
+    ratioThreat.innerText = `${Number((100 - val).toFixed(2))}%`;
   });
 
   document.getElementById("btn-save-config").addEventListener("click", () => {
@@ -551,11 +561,17 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await fetch("/api/preflight", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: transport, address: address, tls: field("https").checked || port === "443", timeout_ms: 2000 })
+        body: JSON.stringify({ type: transport, address: address, tls: field("https").checked || port === "443", timeout_ms: 2000,
+          ...replaySettings(), target_eps: Number(epsSlider.value), duration_seconds: Number(field("duration").value),
+          recorded_ratio: 1 - Number(ratioSlider.value) / 100 })
       });
       const data = await res.json();
 
       // 1. Fleet collision check
+      if (!res.ok) {
+        invalidatePreflight();
+        throw new Error(data.error || "Replay preflight failed");
+      }
       if (data.checks && data.checks.fleet_collision_free) {
         diagFleetStatus.className = "diag-status status-passed";
         diagFleetStatus.innerText = "✓ Passed (0 Collisions)";
@@ -602,7 +618,7 @@ document.addEventListener("DOMContentLoaded", () => {
         btnStart.disabled = false;
         btnStart.title = "Start Simulation Run";
         preflightBanner.className = "preflight-banner success";
-        preflightBanner.textContent = `✓ PREFLIGHT PASSED: Ready to start. Throughput is measured during the run.`;
+        preflightBanner.textContent = data.replay_preview ? "✓ Ready · " + data.replay_preview : "✓ Ready to start. Throughput is measured during the run.";
       } else {
         preflightPassed = false;
         btnStart.disabled = true;
@@ -635,7 +651,7 @@ document.addEventListener("DOMContentLoaded", () => {
           const a = run.accounting;
           const row = body.insertRow();
           for (const value of [run.run_id, a.TotalGenerated, a.TotalAcknowledged, a.TotalUnknown,
-            run.benchmark?.Indexed ?? "—", run.error || "Completed"]) {
+            run.benchmark?.Indexed ?? "—", run.error || (run.replay ? `${run.replay.Recorded} recorded · ${run.replay.Imported} imported · ${run.replay.Rules?.filter(r => r.Alert === "verified").length || 0} verified` : "Completed")]) {
             row.insertCell().textContent = value.toLocaleString();
           }
         }
@@ -677,11 +693,85 @@ document.addEventListener("DOMContentLoaded", () => {
 
   btnRefreshReports.addEventListener("click", loadReports);
 
+  const rp = id => document.getElementById("rp-" + id);
+  const selected = new Set();
+  let recordings = [];
+  function replaySettings() {
+    const mode = rp("mode").value;
+    const selection = rp("selection").value;
+    const imported = Number(rp("normal").value) / 100;
+    return {
+      attack_data: {
+        enabled: mode !== "off", mode: selection,
+        files: selection === "selected" ? [...selected] : [],
+        techniques: rp("technique").value.toUpperCase().split(/[,\s]+/).filter(Boolean),
+        inject_at_offset: mode === "load" ? "0s" : rp("offset").value,
+        delay_between_techniques: mode === "load" ? "0s" : rp("gap").value
+      },
+      replay: {mode, timestamp_mode: rp("clock").value, spectra_windows_json: rp("windows").checked},
+      normal_traffic: {mode: imported === 0 ? "synthetic" : imported === 1 ? "imported" : "mixed",
+        imported_ratio: imported, synthetic_ratio: 1 - imported}
+    };
+  }
+  function drawLibrary() {
+    const query = rp("search").value.trim().toLowerCase();
+    const list = rp("library");
+    list.replaceChildren();
+    let visible = 0;
+    for (const f of recordings) {
+      const description = [f.Path, f.Techniques?.join(", "), f.Sourcetype, f.Format, f.Issue || (f.Events ? f.Events + " events" : f.Bytes + " bytes")].filter(Boolean).join(" · ");
+      if (!description.toLowerCase().includes(query)) continue;
+      visible++;
+      const label = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.checked = selected.has(f.Path);
+      check.disabled = Boolean(f.Issue);
+      check.onchange = () => {
+        if (check.checked) selected.add(f.Path); else selected.delete(f.Path);
+        rp("selection").value = "selected";
+        invalidatePreflight();
+        count();
+      };
+      label.append(check, " " + description);
+      list.append(label);
+    }
+    function count() { rp("count").textContent = `${visible} of ${recordings.length} entries · ${selected.size} selected`; }
+    count();
+  }
+  async function loadReplay() {
+    const catalog = await fetch("/api/replay/catalog");
+    if (catalog.ok) { recordings = (await catalog.json()).files || []; drawLibrary(); }
+    else rp("count").textContent = "Run dataset-index to build the catalog.";
+    const results = await fetch("/api/reports/download?name=coverage.json");
+    rp("results").replaceChildren();
+    if (!results.ok) { rp("summary").textContent = "Run coverage or a replay first."; return; }
+    const data = await results.json();
+    const rules = data.Rules || [];
+    rp("summary").textContent = [`${rules.length} rules · ${rules.filter(r => r.Alert === "verified").length} verified alerts · ${data.Recorded} recorded events`, ...(data.Warnings || [])].join(" · ");
+    for (const r of rules) {
+      const row = rp("results").insertRow();
+      row.title = [r.File, r.AlertID].filter(Boolean).join(" · ");
+      for (const v of [r.Rule.Name, r.Rule.Status === "ready" ? r.Match : r.Rule.Status, r.Offline, r.Replay, r.Indexed, r.Alert]) row.insertCell().textContent = v || "—";
+    }
+  }
+  document.getElementById("refresh-library").onclick = loadReplay;
+  document.getElementById("replay-settings").oninput = invalidatePreflight;
+  rp("search").oninput = drawLibrary;
   // Start from the actual server configuration without requesting its credentials.
-  fetch("/api/config").then(res => res.json()).then(({simulation: sim, destination: d}) => {
+  fetch("/api/config").then(res => res.json()).then(({simulation: sim, destination: d, replay, attack_data: a, normal_traffic: n}) => {
+    rp("mode").value = a.enabled ? replay.mode : "off";
+    rp("selection").value = a.mode;
+    rp("clock").value = replay.timestamp_mode;
+    rp("windows").checked = replay.spectra_windows_json;
+    rp("normal").value = n.mode === "imported" ? 100 : n.imported_ratio * 100;
+    rp("technique").value = a.techniques?.join(", ") || "";
+    rp("offset").value = a.inject_at_offset || "0s";
+    rp("gap").value = a.delay_between_techniques || "0s";
+    for (const file of a.files || []) selected.add(file);
     epsSlider.max = Math.max(Number(epsSlider.max), sim.target_eps);
     epsSlider.value = sim.target_eps;
-    ratioSlider.value = Math.round(100 * sim.normal_ratio);
+    ratioSlider.value = 100 * sim.normal_ratio;
     field("duration").value = sim.duration_seconds;
     field("transport").value = d.transport === "splunk_hec" ? "hec" : d.transport;
     field("host").value = d.host;

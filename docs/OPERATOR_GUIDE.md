@@ -142,3 +142,7 @@ The embedded server exposes a complete HTTP/JSON REST API bound strictly to `127
 curl -H "Content-Type: application/json" -d '{"simulation":{"target_eps":1000,"duration_seconds":5},"destination":{"transport":"mock"}}' http://127.0.0.1:8080/api/run/start
 curl http://127.0.0.1:8080/api/history
 ```
+
+## Recorded replay
+
+Follow the [replay runbook](REPLAY.md) to synchronize the sibling dataset checkout, run the offline showcase, assess the rule inventory or use an isolated index.

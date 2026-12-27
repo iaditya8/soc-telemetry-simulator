@@ -80,3 +80,9 @@ The run owns batch limits, a flush timer, and per-source counts for the outstand
 The accounting engine tracks lifecycle counts per source plus generated totals per endpoint and scenario. The web hub samples the same counters and queue every 250 ms. See [delivery reconciliation](METRICS_AND_RECONCILIATION.md) for the final checks.
 
 `pkg/report` saves the latest HTML, JSON and CSV files. When enabled, SQLite stores one redacted JSON summary per run keyed by run ID. The benchmark uses a separate disposable database for raw indexed payloads, described in [benchmark results](../BENCHMARK_RESULTS.md).
+
+## Recorded telemetry extension
+
+With replay enabled, the pipeline prepares the capture selection before starting the run clock. An ordered producer merges the recorded timeline with the baseline using 10 ms quotas. Capture files from the same directory share a timeline. The producer sorts each capture in temporary SQLite storage, caching small selections in memory. A separate SQLite catalog holds persistent metadata. The producer passes the original source, sourcetype, host and event time alongside the pooled payload to the existing ring and writer.
+
+The [recorded replay guide](REPLAY.md) describes the optional producer, offline catalog, Spectra integration and its evidence boundaries.

@@ -1,0 +1,21 @@
+simulation:
+  target_eps: 10000
+  duration_seconds: 60
+  normal_ratio: 0.95
+  suspicious_ratio: 0.05
+destination:
+  transport: mock
+ledger:
+  report_output_dir: reports/mixed-load
+  database_path: scratch/history.db
+replay:
+  mode: load
+  timestamp_mode: fit_duration
+attack_data:
+  enabled: true
+  mode: selected
+  repo_path: ../attack_data
+  files:
+    - datasets/attack_techniques/T1059.001/atomic_red_team/captcha_windows-sysmon.log
+    - datasets/attack_techniques/T1558.003/unusual_number_of_kerberos_service_tickets_requested/windows-xml.log
+    - datasets/attack_techniques/T1070.001/windows_event_log_cleared/windows-security.log

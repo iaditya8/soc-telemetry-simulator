@@ -26,6 +26,7 @@
         <button id="tab-btn-monitor" class="nav-tab active" role="tab" aria-selected="true" aria-controls="tab-monitor" data-tab="tab-monitor">Live Monitor</button>
         <button id="tab-btn-fleet" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-fleet" data-tab="tab-fleet">Fleet Manager</button>
         <button id="tab-btn-catalog" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-catalog" data-tab="tab-catalog">Event Catalog</button>
+        <button id="tab-btn-replay" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-replay" data-tab="tab-replay">Recorded replay</button>
         <button id="tab-btn-config" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-config" data-tab="tab-config">Run Configurator</button>
         <button id="tab-btn-preflight" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-preflight" data-tab="tab-preflight">Preflight Validator</button>
         <button id="tab-btn-reports" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-reports" data-tab="tab-reports">Reports Archive</button>
@@ -299,6 +300,29 @@
         </div>
       </section>
 
+      <section id="tab-replay" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-replay">
+        <div class="card">
+          <div class="panel-header"><h3>Replay controls</h3><button class="btn btn-secondary" id="refresh-library">Refresh catalog</button></div>
+          <p id="rp-live" class="subtext" aria-live="off"></p>
+          <div class="config-sections" id="replay-settings">
+            <div class="form-group"><label for="rp-mode">Workload</label><select id="rp-mode"><option value="off">Synthetic simulator</option><option value="detection">Detection replay</option><option value="load">Fixed EPS load</option></select></div>
+            <div class="form-group"><label for="rp-clock">Recording time</label><select id="rp-clock"><option value="preserve_deltas">Preserve intervals</option><option value="fit_duration">Fit run duration</option><option value="original">Historical timestamps</option></select></div>
+            <div class="form-group"><label for="rp-selection">Selection</label><select id="rp-selection"><option value="selected">Selected files</option><option value="single">Single technique</option><option value="all">All matched rules</option><option value="baseline">Baseline only</option></select></div>
+            <div class="form-group"><label for="rp-technique">Technique IDs</label><input id="rp-technique" type="text" placeholder="T1558.003"></div>
+            <div class="form-group"><label for="rp-offset">Start delay</label><input id="rp-offset" type="text" value="0s"></div>
+            <div class="form-group"><label for="rp-gap">Gap between captures</label><input id="rp-gap" type="text" value="0s"></div>
+            <div class="form-group"><label for="rp-normal">Imported baseline (%)</label><input id="rp-normal" type="number" min="0" max="100" step="0.1" value="0"></div>
+            <div class="form-group"><label><input type="checkbox" id="rp-windows"> Windows JSON for Spectra</label></div>
+          </div>
+          <p class="subtext">Set rate, duration and destination in Run Configurator. File selections take precedence over technique IDs. Imports use the server's configured directory.</p>
+          <div class="section-title">Dataset library</div>
+          <div class="form-group"><label for="rp-search" id="rp-count">Local recordings</label><input id="rp-search" type="search" placeholder="Filter by technique, path, format or sourcetype"></div>
+          <div id="rp-library" class="replay-scroll"></div>
+          <div class="section-title">Detection coverage</div>
+          <p id="rp-summary" class="subtext"></p>
+          <div class="replay-scroll"><table><thead><tr><th>Rule</th><th>Compatibility</th><th>Offline</th><th>Replay</th><th>Indexed</th><th>Alert</th></tr></thead><tbody id="rp-results"></tbody></table></div>
+        </div>
+      </section>
       <!-- TAB 4: RUN CONFIGURATOR -->
       <section id="tab-config" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-config">
         <div class="card">
@@ -327,7 +351,7 @@
               <h4>2. Traffic Mix (Normal vs Suspicious)</h4>
               <div class="form-group">
                 <label for="cfg-ratio-slider">Normal Baseline Ratio: <strong id="cfg-ratio-normal">95%</strong> | Suspicious: <strong id="cfg-ratio-threat">5%</strong></label>
-                <input type="range" id="cfg-ratio-slider" min="0" max="100" value="95" class="slider">
+                <input type="range" id="cfg-ratio-slider" min="0" max="100" step="0.01" value="95" class="slider">
               </div>
               <div class="form-group">
                 <label>Active MITRE ATT&CK Scenarios</label>
