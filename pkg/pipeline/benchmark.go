@@ -33,6 +33,9 @@ type testIndex struct {
 const chunk = 100
 
 func Benchmark(ctx context.Context, cfg config.Config) (report.RunReportData, error) {
+	cfg.Validation.Enabled = false
+	cfg.Spectra.API = ""
+	cfg.Sigma.Tester = ""
 	var empty report.RunReportData
 	if cfg.Simulation.DurationSeconds <= 0 {
 		return empty, errors.New("benchmark requires a finite duration")

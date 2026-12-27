@@ -10,6 +10,12 @@ import (
 
 // Config represents the complete runtime configuration for the SOC Telemetry Simulator.
 type Config struct {
+	Replay      ReplayConfig      `yaml:"replay" json:"replay"`
+	AttackData  AttackConfig      `yaml:"attack_data" json:"attack_data"`
+	Normal      NormalConfig      `yaml:"normal_traffic" json:"normal_traffic"`
+	Sigma       SigmaConfig       `yaml:"sigma" json:"sigma"`
+	Spectra     SpectraConfig     `yaml:"spectra" json:"spectra"`
+	Validation  ValidationConfig  `yaml:"validation" json:"validation"`
 	Simulation  SimulationConfig  `yaml:"simulation" json:"simulation"`
 	Fleet       FleetConfig       `yaml:"fleet" json:"fleet"`
 	Destination DestinationConfig `yaml:"destination" json:"destination"`
@@ -72,6 +78,12 @@ type LedgerConfig struct {
 // DefaultConfig returns safe, pre-validated defaults matching specifications.
 func DefaultConfig() *Config {
 	return &Config{
+		Replay:     ReplayConfig{Mode: "detection", TimestampMode: "preserve_deltas"},
+		AttackData: AttackConfig{RepoPath: "../attack_data", Catalog: "scratch/replay.db", Mode: "selected"},
+		Normal:     NormalConfig{Mode: "synthetic"},
+		Sigma:      SigmaConfig{Discovery: "hybrid", RulesPath: "../Dissertation project/rules", Expected: 50},
+		Spectra:    SpectraConfig{TokenEnv: "SPECTRA_API_TOKEN"},
+		Validation: ValidationConfig{Timeout: "120s"},
 		Simulation: SimulationConfig{
 			TargetEPS:       1000,
 			DurationSeconds: 60,
@@ -139,6 +151,9 @@ func LoadConfig(path string) (*Config, error) {
 
 // Validate checks internal consistency and safety constraints.
 func (c *Config) Validate() error {
+	if err := c.ValidateReplay(); err != nil {
+		return err
+	}
 	if c.Simulation.DurationSeconds < 0 {
 		return fmt.Errorf("duration_seconds cannot be negative")
 	}

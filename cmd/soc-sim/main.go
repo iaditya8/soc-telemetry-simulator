@@ -13,6 +13,7 @@ import (
 
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/config"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/pipeline"
+	"github.com/iaditya8/soc-telemetry-simulator/pkg/replay"
 
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/mockserver"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/web"
@@ -39,7 +40,9 @@ func main() {
 	targetEPS := flag.Int("eps", 0, "Override target EPS (events/sec)")
 	durationSec := flag.Int("duration", -1, "Override duration in seconds (0 = continuous)")
 	showVersion := flag.Bool("version", false, "Display software version and exit")
-	mode := flag.String("mode", "run", "Execution mode: run, server, receiver, benchmark")
+	mode := flag.String("mode", "run", "run, server, receiver, benchmark, dataset-sync, dataset-index, coverage")
+	technique := flag.String("technique", "", "Replay one recorded technique instead of the profile selection")
+	details := flag.Bool("details", false, "Scan individual events during dataset indexing")
 	destTransport := flag.String("transport", "", "Override destination transport (tcp, tls, hec, http)")
 	destHost := flag.String("dest-host", "", "Override destination target host/IP")
 	destPort := flag.Int("dest-port", 0, "Override destination target port (e.g. 514, 8888)")
@@ -80,7 +83,45 @@ func main() {
 		cfg.Destination.Port = *destPort
 	}
 
+	if tester := os.Getenv("SPECTRA_OFFLINE_TESTER"); tester != "" && *mode != "benchmark" {
+		cfg.Sigma.Tester = tester
+	}
+	if *technique != "" {
+		if !cfg.AttackData.Enabled {
+			fmt.Fprintln(os.Stderr, "-technique requires a replay profile")
+			os.Exit(1)
+		}
+		cfg.AttackData.Mode = "single"
+		cfg.AttackData.Files = nil
+		cfg.AttackData.Techniques = []string{*technique}
+	}
 	switch *mode {
+	case "dataset-sync", "dataset-index", "coverage":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		if *mode == "dataset-sync" {
+			err = replay.Sync(ctx, cfg.AttackData)
+		} else if *mode == "dataset-index" {
+			err = replay.Index(ctx, cfg.AttackData, *details)
+			if err == nil {
+				var list []replay.File
+				list, _, err = replay.Catalog(cfg.AttackData.Catalog)
+				issues := 0
+				for _, f := range list {
+					if f.Issue != "" {
+						issues++
+					}
+				}
+				fmt.Printf("%d catalog entries, %d unavailable or unsupported\n", len(list), issues)
+			}
+		} else {
+			err = replay.CoverageReport(ctx, *cfg)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	case "run", "benchmark":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()

@@ -24,6 +24,7 @@ import (
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/formatter"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/ledger"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/pipeline"
+	"github.com/iaditya8/soc-telemetry-simulator/pkg/replay"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/report"
 )
 
@@ -67,15 +68,16 @@ type Server struct {
 	current          *pipeline.Run
 	shuttingDown     bool
 
-	mu           sync.RWMutex
-	state        RunState
-	currentRunID string
-	activeConfig config.Config
-	fleetMgr     *fleet.FleetManager
-	accounting   *ledger.AccountingEngine
-	cancelSim    context.CancelFunc
-	simDone      chan struct{}
-	hub          *TelemetryHub
+	mu                sync.RWMutex
+	state             RunState
+	currentRunID      string
+	activeConfig      config.Config
+	replayDestination config.DestinationConfig
+	fleetMgr          *fleet.FleetManager
+	accounting        *ledger.AccountingEngine
+	cancelSim         context.CancelFunc
+	simDone           chan struct{}
+	hub               *TelemetryHub
 }
 
 // NewServer initializes a new Server bound strictly to localhost.
@@ -116,12 +118,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:          cfg,
-		startTime:    time.Now(),
-		state:        StateIdle,
-		activeConfig: *defaultCfg,
-		fleetMgr:     fm,
-		accounting:   ledger.NewAccountingEngine(),
+		cfg:               cfg,
+		startTime:         time.Now(),
+		state:             StateIdle,
+		activeConfig:      *defaultCfg,
+		replayDestination: defaultCfg.Destination,
+		fleetMgr:          fm,
+		accounting:        ledger.NewAccountingEngine(),
 	}
 	s.hub = NewTelemetryHub(s)
 
@@ -142,11 +145,27 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// API routes
 	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/replay/catalog", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		path := s.activeConfig.AttackData.Catalog
+		s.mu.RUnlock()
+		files, revision, err := replay.Catalog(path)
+		if err != nil {
+			writeError(w, 404, "Run dataset-index to build the local catalog")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"revision": revision, "files": files})
+	})
 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.RLock()
 		cfg := s.activeConfig
 		s.mu.RUnlock()
 		cfg.Destination.AuthToken = ""
+		cfg.Spectra = config.SpectraConfig{}
+		cfg.Sigma = config.SigmaConfig{}
+		cfg.Normal.ImportPath = ""
+		cfg.AttackData.RepoPath = ""
+		cfg.AttackData.Catalog = ""
 		writeJSON(w, 200, cfg)
 	})
 	mux.HandleFunc("GET /api/history", func(w http.ResponseWriter, r *http.Request) {
@@ -478,6 +497,8 @@ func (s *Server) handleRunStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reqConfig := s.activeConfig
+	reqConfig.AttackData.Techniques = append([]string(nil), reqConfig.AttackData.Techniques...)
+	reqConfig.AttackData.Files = append([]string(nil), reqConfig.AttackData.Files...)
 	reqConfig.Simulation.ActiveScenarios = append([]string{}, reqConfig.Simulation.ActiveScenarios...)
 	old := reqConfig.Destination
 	reqConfig.Destination.AuthToken = ""
@@ -490,7 +511,16 @@ func (s *Server) handleRunStart(w http.ResponseWriter, r *http.Request) {
 	// Only the server operator chooses file paths and the persistence policy.
 	reqConfig.Ledger = s.activeConfig.Ledger
 	reqConfig.Server = s.activeConfig.Server
+	base := s.activeConfig
+	reqConfig.Sigma, reqConfig.Spectra, reqConfig.Validation = base.Sigma, base.Spectra, base.Validation
+	reqConfig.AttackData.RepoPath, reqConfig.AttackData.Catalog, reqConfig.AttackData.Revision = base.AttackData.RepoPath, base.AttackData.Catalog, base.AttackData.Revision
+	reqConfig.Normal.ImportPath = base.Normal.ImportPath
 	d := &reqConfig.Destination
+	trusted := s.replayDestination
+	if reqConfig.AttackData.Enabled && d.Transport != "mock" && d.Transport != "file" && (trusted.Host != d.Host || trusted.Port != d.Port || trusted.Transport != d.Transport || trusted.Path != d.Path || trusted.TLSVerify != d.TLSVerify) {
+		writeError(w, 400, "Replay to a remote destination requires a matching server profile")
+		return
+	}
 	if d.AuthToken == "" && old.Host == d.Host && old.Port == d.Port && old.Transport == d.Transport && old.Path == d.Path && old.TLSVerify == d.TLSVerify {
 		d.AuthToken = old.AuthToken
 	}
@@ -866,7 +896,7 @@ func (s *Server) handleReportDownload(w http.ResponseWriter, r *http.Request) {
 
 func isReport(name string) bool {
 	switch filepath.Ext(name) {
-	case ".json", ".html", ".csv":
+	case ".json", ".html", ".csv", ".md":
 		return true
 	}
 	return false

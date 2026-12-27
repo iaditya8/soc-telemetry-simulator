@@ -43,6 +43,19 @@ go build -ldflags="-s -w" -o bin/soc-sim.exe ./cmd/soc-sim
 
 Use the checked-in `config.yaml`. This sample used 100 endpoints, 5% requested suspicious events, a 50,000-event ring in pause mode and batches of up to 500 records. The target includes headroom for the final flush. A result above 100,000 indexed EPS requires the measured rate to cross that threshold. The general pass flag also works for smaller tests and allows 5% pacing tolerance.
 
+### Mixed recording benchmark
+
+The [mixed load profile](configs/mixed-load.yaml) used 95% synthetic baseline and 5% cycling recorded XML events from the three Splunk captures on Windows. Each run used a separate loopback SQLite index. All four ordered payload digests matched. The timed phase excludes dataset preparation and the final independent readback.
+
+| Target EPS | Seconds | Indexed records | Indexed EPS | Sampled peak Go heap (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 60 | 60,000 | 999.96 | 4.79 |
+| 10,000 | 300 | 3,000,000 | 9,999.76 | 10.57 |
+| 50,000 | 120 | 6,000,000 | 49,995.07 | 17.43 |
+| 100,000 | 60 | 6,000,000 | 99,926.48 | 25.87 |
+
+These results measure local indexing. Spectra's parsing, rule evaluation and alert storage require separate measurements.
+
 ### Measurement boundary
 
 The benchmark starts a private HTTP listener on a random loopback port in the simulator process. It overrides the destination and clears credentials. The timer covers generation, formatting, queuing, transmission, receiver processing, database commits and the final flush. Each HTTP success follows a committed transaction. The receiver counts line-delimited records independently.

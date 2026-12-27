@@ -1,5 +1,7 @@
 # Delivery accounting and SIEM reconciliation
 
+During recorded replay, the suspicious counter measures all events from selected attack captures. Each event contributes once under the capture's first technique. Some captures include ordinary activity. Imported and synthetic background events contribute to normal traffic. Recorded and imported events use ordinal zero outside the generated fleet. See [replay evidence](REPLAY.md) for offline matches and verified alert attribution.
+
 ## What each total means
 
 | Stage | Measurement |

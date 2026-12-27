@@ -21,16 +21,19 @@ import (
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/ledger"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/mockserver"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/queue"
+	"github.com/iaditya8/soc-telemetry-simulator/pkg/replay"
 	"github.com/iaditya8/soc-telemetry-simulator/pkg/report"
 )
 
 type Run struct {
-	ID         string
-	Config     config.Config
-	Fleet      *fleet.FleetManager
-	Accounting *ledger.AccountingEngine
-	Queue      *queue.RingBuffer
-	index      *testIndex
+	ID          string
+	Config      config.Config
+	Fleet       *fleet.FleetManager
+	Accounting  *ledger.AccountingEngine
+	Queue       *queue.RingBuffer
+	index       *testIndex
+	replay      *replay.Stream
+	producerErr error
 }
 
 func New(cfg config.Config) (*Run, error) {
@@ -75,8 +78,7 @@ func New(cfg config.Config) (*Run, error) {
 
 func (r *Run) produce(ctx context.Context) {
 	defer r.Queue.Close()
-	engine := generator.NewEngine(r.Config.Simulation, r.Fleet, nil)
-	engine.RunTo(ctx, func(b *buffer.ByteBuffer, scenario string, ep uint32) {
+	emit := func(b *buffer.ByteBuffer, scenario string, ep uint32) {
 		source := b.Source
 		class := ledger.ClassNormal
 		if scenario != "" {
@@ -86,12 +88,25 @@ func (r *Run) produce(ctx context.Context) {
 		if err := r.Queue.Push(b); err != nil {
 			r.Accounting.RecordDropped(source, 1)
 		}
-	})
+	}
+	if r.replay != nil {
+		r.producerErr = r.replay.Run(ctx, r.Fleet, emit)
+		return
+	}
+	generator.NewEngine(r.Config.Simulation, r.Fleet, nil).RunTo(ctx, emit)
 }
 
 // Execute runs once. Cancellation stops generation and lets queued events drain.
 func (r *Run) Execute(ctx context.Context) (report.RunReportData, error) {
 	cfg := r.Config
+	if cfg.AttackData.Enabled {
+		stream, e := replay.Prepare(ctx, cfg)
+		if e != nil {
+			return report.RunReportData{}, e
+		}
+		defer stream.Close()
+		r.replay = stream
+	}
 	var before, after runtime.MemStats
 	if r.index != nil {
 		runtime.ReadMemStats(&before)
@@ -103,6 +118,10 @@ func (r *Run) Execute(ctx context.Context) (report.RunReportData, error) {
 	data.Duration = data.EndTime.Sub(start)
 	data.DurationSeconds = data.Duration.Seconds()
 	data.Accounting = r.Accounting.Snapshot()
+	if r.replay != nil {
+		data.Replay = r.replay.Result
+		err = errors.Join(err, r.producerErr, r.replay.Finish(ctx, data.Accounting, start, data.EndTime))
+	}
 	a := data.Accounting
 	data.ActualEPS = float64(a.TotalGenerated) / data.DurationSeconds
 	err = errors.Join(err, a.ValidateFinal())
@@ -284,7 +303,12 @@ func (r *Run) stream(ctx context.Context) (err error) {
 			if r.index != nil {
 				r.index.sent.Write(b.Bytes())
 			}
-			if firstErr = dst.WriteRaw(b.Bytes()); firstErr != nil {
+			if isHTTP {
+				firstErr = httpClient.WriteRecord(b.Bytes(), b.Metadata)
+			} else {
+				firstErr = dst.WriteRaw(b.Bytes())
+			}
+			if firstErr != nil {
 				cancel()
 				flush()
 			}
