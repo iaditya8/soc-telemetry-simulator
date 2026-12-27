@@ -182,11 +182,36 @@ func readRecords(ctx context.Context, reader io.Reader, kind string, year int, f
 		r.Discard(3)
 	}
 	if kind == "json" {
+		// CloudTrail exports may contain an array in a Records envelope.
+		acceptObject := func(raw []byte) error {
+			if bytes.Contains(raw, []byte(`"Records"`)) {
+				var wrapper struct {
+					Records []json.RawMessage `json:"Records"`
+				}
+				if json.Unmarshal(raw, &wrapper) == nil && wrapper.Records != nil {
+					for _, item := range wrapper.Records {
+						if err := accept(item); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+			}
+			return accept(raw)
+		}
 		// Decode arrays and formatted objects. Resynchronize newline-delimited input after bad lines.
 		for {
-			line, e := r.ReadBytes('\n')
-			if len(line) > maxRecord {
-				return errors.New("oversized JSON line")
+			line, e := r.ReadSlice('\n')
+			if e == bufio.ErrBufferFull && !bytes.HasPrefix(bytes.TrimSpace(line), []byte("[")) {
+				joined := append([]byte(nil), line...)
+				for e == bufio.ErrBufferFull {
+					line, e = r.ReadSlice('\n')
+					joined = append(joined, line...)
+					if len(joined) > maxRecord {
+						return errors.New("oversized JSON line")
+					}
+				}
+				line = joined
 			}
 			line = bytes.TrimSpace(line)
 			if len(line) > 0 {
@@ -207,7 +232,7 @@ func readRecords(ctx context.Context, reader io.Reader, kind string, year int, f
 						if err := json.Compact(&compact, msg); err != nil {
 							return err
 						}
-						if err := accept(compact.Bytes()); err != nil {
+						if err := acceptObject(compact.Bytes()); err != nil {
 							return err
 						}
 					}
@@ -220,7 +245,7 @@ func readRecords(ctx context.Context, reader io.Reader, kind string, year int, f
 				}
 				if line[0] != '{' || !json.Valid(line) {
 					f.Invalid++
-				} else if err := accept(line); err != nil {
+				} else if err := acceptObject(line); err != nil {
 					return err
 				}
 			}

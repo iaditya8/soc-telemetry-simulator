@@ -561,7 +561,9 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await fetch("/api/preflight", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: transport, address: address, tls: field("https").checked || port === "443", timeout_ms: 2000 })
+        body: JSON.stringify({ type: transport, address: address, tls: field("https").checked || port === "443", timeout_ms: 2000,
+          ...replaySettings(), target_eps: Number(epsSlider.value), duration_seconds: Number(field("duration").value),
+          recorded_ratio: 1 - Number(ratioSlider.value) / 100 })
       });
       const data = await res.json();
 
@@ -612,7 +614,7 @@ document.addEventListener("DOMContentLoaded", () => {
         btnStart.disabled = false;
         btnStart.title = "Start Simulation Run";
         preflightBanner.className = "preflight-banner success";
-        preflightBanner.textContent = `✓ PREFLIGHT PASSED: Ready to start. Throughput is measured during the run.`;
+        preflightBanner.textContent = data.replay_preview ? "✓ Ready · " + data.replay_preview : "✓ Ready to start. Throughput is measured during the run.";
       } else {
         preflightPassed = false;
         btnStart.disabled = true;

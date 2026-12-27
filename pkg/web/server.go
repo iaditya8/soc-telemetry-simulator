@@ -610,10 +610,16 @@ func (s *Server) handleRunStop(w http.ResponseWriter, r *http.Request) {
 
 // PreflightRequest defines parameters for connectivity testing.
 type PreflightRequest struct {
-	Type      string `json:"type"`       // "tcp" or "splunk_hec"
-	Address   string `json:"address"`    // e.g. "127.0.0.1:9000" or "http://127.0.0.1:8088"
-	TLS       bool   `json:"tls"`        // whether TLS is enabled
-	TimeoutMS int    `json:"timeout_ms"` // timeout in milliseconds (default 2000)
+	Attack        config.AttackConfig `json:"attack_data"`
+	Replay        config.ReplayConfig `json:"replay"`
+	Normal        config.NormalConfig `json:"normal_traffic"`
+	Duration      int                 `json:"duration_seconds"`
+	EPS           int                 `json:"target_eps"`
+	RecordedRatio float64             `json:"recorded_ratio"`
+	Type          string              `json:"type"`       // "tcp" or "splunk_hec"
+	Address       string              `json:"address"`    // e.g. "127.0.0.1:9000" or "http://127.0.0.1:8088"
+	TLS           bool                `json:"tls"`        // whether TLS is enabled
+	TimeoutMS     int                 `json:"timeout_ms"` // timeout in milliseconds (default 2000)
 }
 
 // POST /api/preflight
@@ -624,7 +630,7 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req PreflightRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
@@ -634,6 +640,31 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var preview string
+	if req.Attack.Enabled {
+		s.mu.RLock()
+		cfg := s.activeConfig
+		s.mu.RUnlock()
+		cfg.AttackData.Enabled = true
+		cfg.AttackData.Mode = req.Attack.Mode
+		cfg.AttackData.Techniques, cfg.AttackData.Files = req.Attack.Techniques, req.Attack.Files
+		cfg.AttackData.Offset, cfg.AttackData.Delay = req.Attack.Offset, req.Attack.Delay
+		cfg.Replay = req.Replay
+		cfg.Normal.Mode, cfg.Normal.Synthetic, cfg.Normal.Imported = req.Normal.Mode, req.Normal.Synthetic, req.Normal.Imported
+		cfg.Simulation.TargetEPS, cfg.Simulation.DurationSeconds = req.EPS, req.Duration
+		cfg.Simulation.NormalRatio, cfg.Simulation.SuspiciousRatio = 1-req.RecordedRatio, req.RecordedRatio
+		if err := cfg.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		stream, err := replay.Prepare(r.Context(), cfg)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		preview = stream.Preview()
+		stream.Close()
+	}
 	timeout := 2 * time.Second
 	if req.TimeoutMS > 0 {
 		timeout = time.Duration(req.TimeoutMS) * time.Millisecond
@@ -803,10 +834,11 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success":    true,
-		"latency_ms": latency,
-		"checks":     checks,
-		"error":      nil,
+		"success":        true,
+		"replay_preview": preview,
+		"latency_ms":     latency,
+		"checks":         checks,
+		"error":          nil,
 	})
 }
 

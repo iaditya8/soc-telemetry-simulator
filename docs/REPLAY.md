@@ -29,7 +29,7 @@ $env:SPECTRA_OFFLINE_TESTER = "$PWD/bin/spectra-rule-tester.exe"
 ./bin/soc-sim.exe -mode server -config configs/showcase.yaml
 ```
 
-The showcase replays PowerShell process creation, Kerberos service ticket activity and Windows audit log clearing over a synthetic baseline. Its 60-second schedule compresses a multi-day recording. The offline evaluator tests original event intervals separately. Open **Recorded replay** in the dashboard to filter the library, choose recordings and inspect coverage. Configure rate, duration and destination under **Run Configurator**, then run preflight. The web UI uses operator-defined local paths. For remote replay the server profile must already specify the destination.
+The showcase replays PowerShell process creation, Kerberos service ticket activity and Windows audit log clearing over a synthetic baseline. Its 60-second schedule compresses a multi-day recording. The offline evaluator tests original event intervals separately. Open **Recorded replay** at [the local showcase dashboard](http://127.0.0.1:18081) to filter the library, choose recordings and inspect coverage. Configure rate, duration and destination under **Run Configurator**, then run preflight to preview record counts and timing. The web UI uses operator-defined local paths. For remote replay the server profile must already specify the destination.
 
 ## Single technique and complete inventory
 

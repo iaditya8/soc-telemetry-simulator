@@ -3,6 +3,9 @@ simulation:
   duration_seconds: 60
   normal_ratio: 0.95
   suspicious_ratio: 0.05
+server:
+  bind_address: 127.0.0.1
+  port: 18081
 destination:
   transport: mock
 ledger:

@@ -36,6 +36,7 @@ func TestDecoders(t *testing.T) {
 		valid, bad  int
 	}{
 		{"json", "\n{bad}\n{\"eventTime\":\"2024-03-01T01:02:03Z\"}\n", 1, 1},
+		{"json", `{"Records":[{"eventTime":"2024-03-01T01:02:03Z"},{"eventTime":"2024-03-01T01:02:04Z"}]}`, 2, 0},
 		{"json", "[\n{\"time\": \"2024-03-01T01:02:03Z\"},\n{\"time\": \"2024-03-01T01:02:04Z\"}]", 2, 0},
 		{"text", "<34>Mar  1 01:02:03 workstation sshd: test\n\ninvalid", 1, 1},
 		{"text", "<34>1 2024-03-01T01:02:03Z server sshd 7 - - test", 1, 0},

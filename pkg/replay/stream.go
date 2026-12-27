@@ -81,6 +81,23 @@ type Stream struct {
 }
 
 func (s *Stream) Close() { s.attack.close(); s.normal.close() }
+
+func (s *Stream) Preview() string {
+	counts := fmt.Sprintf("%d captured and %d imported records available", s.attack.count, s.normal.count)
+	if s.cfg.Replay.Mode == "load" {
+		return fmt.Sprintf("%s · %.2f%% recorded slots", counts, s.cfg.Simulation.SuspiciousRatio*100)
+	}
+	var compression float64
+	for _, g := range s.groups {
+		if g.span > 0 {
+			compression = max(compression, float64(g.last.Sub(g.first))/float64(g.span))
+		}
+	}
+	if compression > 1 {
+		counts += fmt.Sprintf(" · up to %.1f× time compression", compression)
+	}
+	return counts
+}
 func (s *Stream) stage(ctx context.Context, cur *cursor, root *os.Root, files []File, normal bool) error {
 	if len(files) == 0 {
 		return errors.New("no compatible inputs selected")
