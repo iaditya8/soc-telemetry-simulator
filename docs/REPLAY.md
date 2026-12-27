@@ -76,7 +76,11 @@ validation:
 
 Use the HEC event path `/services/collector/event` for per-event metadata. The raw HEC path, newline TCP/TLS and file outputs carry the payload only. Start with `baseline` to measure unexpected alerts. Then run detection mode with preserved intervals and a sufficient duration. Check rule revisions and compilation status before interpreting results.
 
-The simulator reads `/api/v1/rules`, `/api/v1/events` and `/api/v1/alerts` with read-only authorization. Verification records pre-run totals, queries the run window and compares recorded payload digests to indexed raw records. It requires a matching rule ID and linked indexed event for an alert. Normalization, suppression and incomplete raw fields can leave results unverified. Verification stores at most 250,000 unique capture digests and reports truncation. Timeout leaves unresolved evidence visible and returns an error.
+The simulator reads `/api/v1/rules`, `/api/v1/events` and `/api/v1/alerts` with read-only authorization. Verification records pre-run totals, queries the run window and compares recorded payload digests to indexed raw records. It matches the alert's `rule_id`, falling back to `rule_ref` when the ID is absent, null or empty.
+
+An alert must link to an indexed replay event. The verifier checks the sample's event ID first. If the sample has no ID, it can use a matching payload digest unless the alert's first-seen time predates the run or cannot be parsed.
+
+For grouped alerts that retain an earlier sample, the verifier also checks for the alert ID and rule ID together in the indexed event's `enrichments.matched_rules`. Repeated runs can therefore verify the same alert ID. A count increase or timestamp alone is insufficient. If the link is missing, the result stays unverified. Verification stores at most 250,000 unique capture digests and reports truncation. Timeout leaves unresolved evidence visible and returns an error.
 
 ## Reading the results
 
